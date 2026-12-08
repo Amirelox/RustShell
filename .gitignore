@@ -1,0 +1,16 @@
+# Local design notes - intentionally kept out of the repository
+plan.md
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
