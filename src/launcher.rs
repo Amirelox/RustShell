@@ -1,0 +1,1000 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromRect, PAINTSTRUCT,
+};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+};
+use windows::Win32::UI::Shell::{
+    ABE_TOP, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Interface, PCWSTR, w};
+
+const CLASS_NAME: PCWSTR = w!("RustShellLauncher");
+const WINDOW_TITLE: PCWSTR = w!("RustShell Launcher");
+
+const WIDTH_DIPS: f32 = 560.0;
+const MAX_HEIGHT_DIPS: f32 = 480.0;
+const PADDING: f32 = 8.0;
+const SEARCH_HEIGHT: f32 = 40.0;
+const LIST_TOP: f32 = PADDING * 2.0 + SEARCH_HEIGHT;
+const ITEM_HEIGHT: f32 = 40.0;
+const ICON_SIZE: f32 = 20.0;
+const APP_CACHE_MILLIS: u64 = 300_000;
+const CLOSE_GUARD_MILLIS: u64 = 300;
+
+const BG: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.106,
+    g: 0.110,
+    b: 0.125,
+    a: 1.0,
+};
+const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.22,
+    g: 0.23,
+    b: 0.26,
+    a: 1.0,
+};
+const PANEL: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.15,
+    g: 0.155,
+    b: 0.17,
+    a: 1.0,
+};
+const HOVER: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.185,
+    g: 0.19,
+    b: 0.21,
+    a: 1.0,
+};
+const ACTIVE: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.23,
+    g: 0.24,
+    b: 0.27,
+    a: 1.0,
+};
+const TEXT: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.93,
+    g: 0.93,
+    b: 0.94,
+    a: 1.0,
+};
+const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.62,
+    g: 0.64,
+    b: 0.68,
+    a: 1.0,
+};
+const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.30,
+    g: 0.76,
+    b: 1.0,
+    a: 1.0,
+};
+
+const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
+const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
+const LOCALE: PCWSTR = w!("pl-PL");
+const HINT: &str = "Szukaj aplikacji…";
+const EMPTY_HINT: &str = "Brak wyników";
+
+static LAUNCHER_HWND: AtomicIsize = AtomicIsize::new(0);
+static VISIBLE: AtomicBool = AtomicBool::new(false);
+static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+pub struct Anchor {
+    pub bar: RECT,
+    pub edge: u32,
+    pub dpi: u32,
+}
+
+pub fn is_open() -> bool {
+    VISIBLE.load(Ordering::Relaxed)
+}
+
+pub unsafe fn toggle(anchor: Anchor) {
+    let hwnd = match ensure_window() {
+        Ok(hwnd) => hwnd,
+        Err(_) => return,
+    };
+
+    if IsWindowVisible(hwnd).as_bool() {
+        hide(hwnd);
+        return;
+    }
+
+    let now = now_millis();
+    if now.saturating_sub(LAST_CLOSED_MS.load(Ordering::Relaxed)) < CLOSE_GUARD_MILLIS {
+        return;
+    }
+
+    if let Some(state) = state(hwnd) {
+        state.reload_if_stale();
+        state.query.clear();
+        state.selection = 0;
+        state.scroll = 0;
+        state.hovered = None;
+        state.last_size = D2D_SIZE_F::default();
+        state.rebuild_filtered();
+        position(hwnd, anchor);
+    }
+
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    SwitchToThisWindow(hwnd, true);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(Some(hwnd));
+
+    VISIBLE.store(true, Ordering::Relaxed);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn hide(hwnd: HWND) {
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    VISIBLE.store(false, Ordering::Relaxed);
+    LAST_CLOSED_MS.store(now_millis(), Ordering::Relaxed);
+}
+
+unsafe fn ensure_window() -> windows::core::Result<HWND> {
+    let existing = LAUNCHER_HWND.load(Ordering::Relaxed);
+    if existing != 0 {
+        return Ok(HWND(existing as *mut _));
+    }
+
+    let instance = GetModuleHandleW(None)?;
+
+    if !CLASS_REGISTERED.swap(true, Ordering::Relaxed) {
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: HINSTANCE(instance.0),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        if RegisterClassW(&window_class) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+    }
+
+    let width = WIDTH_DIPS as i32;
+    let height = MAX_HEIGHT_DIPS as i32;
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        CLASS_NAME,
+        WINDOW_TITLE,
+        WS_POPUP,
+        0,
+        0,
+        width,
+        height,
+        None,
+        None,
+        Some(HINSTANCE(instance.0)),
+        None,
+    )?;
+
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &DWMWCP_ROUND as *const _ as *const c_void,
+        size_of::<i32>() as u32,
+    );
+
+    LAUNCHER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    Ok(hwnd)
+}
+
+unsafe fn position(hwnd: HWND, anchor: Anchor) {
+    let scale = anchor.dpi.max(96) as f32 / 96.0;
+    let width = (WIDTH_DIPS * scale).round() as i32;
+    let max_height = (MAX_HEIGHT_DIPS * scale).round() as i32;
+
+    let monitor = MonitorFromRect(&anchor.bar, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return;
+    }
+    let work = info.rcWork;
+    let height = max_height
+        .min(work.bottom - work.top - (24.0 * scale) as i32)
+        .max((120.0 * scale) as i32);
+
+    let x = anchor
+        .bar
+        .left
+        .min(work.right - width - (PADDING * scale) as i32)
+        .max(work.left + (PADDING * scale) as i32);
+    let y = if anchor.edge == ABE_TOP {
+        anchor.bar.bottom + (PADDING * scale) as i32
+    } else {
+        anchor.bar.top - height - (PADDING * scale) as i32
+    };
+    let y = y.min(work.bottom - height).max(work.top);
+
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        x,
+        y,
+        width,
+        height,
+        SWP_NOACTIVATE,
+    );
+}
+
+struct AppEntry {
+    name: String,
+    name_wide: Vec<u16>,
+    path: Vec<u16>,
+    icon: Option<HICON>,
+    icon_tried: bool,
+}
+
+impl Drop for AppEntry {
+    fn drop(&mut self) {
+        if let Some(icon) = self.icon {
+            let _ = unsafe { DestroyIcon(icon) };
+        }
+    }
+}
+
+pub struct Launcher {
+    hwnd: HWND,
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    target: Option<ID2D1HwndRenderTarget>,
+    gdi: Option<ID2D1GdiInteropRenderTarget>,
+    background: Option<ID2D1SolidColorBrush>,
+    border: Option<ID2D1SolidColorBrush>,
+    panel: Option<ID2D1SolidColorBrush>,
+    hover: Option<ID2D1SolidColorBrush>,
+    active: Option<ID2D1SolidColorBrush>,
+    text: Option<ID2D1SolidColorBrush>,
+    muted: Option<ID2D1SolidColorBrush>,
+    accent: Option<ID2D1SolidColorBrush>,
+    search_format: IDWriteTextFormat,
+    item_format: IDWriteTextFormat,
+    hint_format: IDWriteTextFormat,
+    apps: Vec<AppEntry>,
+    apps_loaded: u64,
+    filtered: Vec<usize>,
+    query: String,
+    selection: usize,
+    scroll: usize,
+    hovered: Option<usize>,
+    tracking_mouse: bool,
+    last_size: D2D_SIZE_F,
+}
+
+impl Launcher {
+    unsafe fn new(hwnd: HWND) -> windows::core::Result<Self> {
+        let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let search_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let item_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let hint_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+        Ok(Self {
+            hwnd,
+            d2d,
+            dwrite,
+            target: None,
+            gdi: None,
+            background: None,
+            border: None,
+            panel: None,
+            hover: None,
+            active: None,
+            text: None,
+            muted: None,
+            accent: None,
+            search_format,
+            item_format,
+            hint_format,
+            apps: Vec::new(),
+            apps_loaded: 0,
+            filtered: Vec::new(),
+            query: String::new(),
+            selection: 0,
+            scroll: 0,
+            hovered: None,
+            tracking_mouse: false,
+            last_size: D2D_SIZE_F::default(),
+        })
+    }
+
+    unsafe fn ensure_target(&mut self) -> windows::core::Result<()> {
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+        let mut client = RECT::default();
+        GetClientRect(self.hwnd, &mut client)?;
+        let width = (client.right - client.left).max(1) as u32;
+        let height = (client.bottom - client.top).max(1) as u32;
+
+        match &self.target {
+            None => {
+                let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let hwnd_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd: self.hwnd,
+                    pixelSize: D2D_SIZE_U { width, height },
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                };
+                let target = self
+                    .d2d
+                    .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
+                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
+                self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
+                self.panel = Some(target.CreateSolidColorBrush(&PANEL, None)?);
+                self.hover = Some(target.CreateSolidColorBrush(&HOVER, None)?);
+                self.active = Some(target.CreateSolidColorBrush(&ACTIVE, None)?);
+                self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
+                self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
+                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
+                self.target = Some(target);
+            }
+            Some(target) => {
+                let size = target.GetPixelSize();
+                if size.width != width || size.height != height {
+                    target.Resize(&D2D_SIZE_U { width, height })?;
+                }
+                target.SetDpi(dpi, dpi);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn reload_if_stale(&mut self) {
+        let now = now_millis();
+        if !self.apps.is_empty() && now.saturating_sub(self.apps_loaded) < APP_CACHE_MILLIS {
+            return;
+        }
+        self.apps = load_apps();
+        self.apps_loaded = now;
+    }
+
+    fn rebuild_filtered(&mut self) {
+        let query = self.query.to_lowercase();
+        self.filtered = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| query.is_empty() || app.name.to_lowercase().contains(&query))
+            .map(|(index, _)| index)
+            .collect();
+        if self.selection >= self.filtered.len() {
+            self.selection = self.filtered.len().saturating_sub(1);
+        }
+        self.clamp_scroll();
+    }
+
+    fn visible_items(&self) -> usize {
+        let available = (self.last_size.height - LIST_TOP - PADDING).max(0.0);
+        (available / ITEM_HEIGHT).floor() as usize
+    }
+
+    fn clamp_scroll(&mut self) {
+        let visible = self.visible_items().max(1);
+        let max_scroll = self.filtered.len().saturating_sub(visible);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+    }
+
+    fn ensure_selection_visible(&mut self) {
+        let visible = self.visible_items().max(1);
+        if self.selection < self.scroll {
+            self.scroll = self.selection;
+        } else if self.selection >= self.scroll + visible {
+            self.scroll = self.selection + 1 - visible;
+        }
+        self.clamp_scroll();
+    }
+
+    fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        if y < LIST_TOP || self.last_size.height <= 0.0 || self.filtered.is_empty() {
+            return None;
+        }
+        if x < PADDING || x > self.last_size.width - PADDING {
+            return None;
+        }
+        let row = ((y - LIST_TOP) / ITEM_HEIGHT) as usize;
+        let visible = self.visible_items();
+        if row >= visible {
+            return None;
+        }
+        let index = self.scroll + row;
+        (index < self.filtered.len()).then_some(index)
+    }
+
+    unsafe fn launch_selected(&mut self) {
+        if let Some(&app_index) = self.filtered.get(self.selection) {
+            launch(&self.apps[app_index]);
+            hide(self.hwnd);
+        }
+    }
+
+    fn measure(&self, text: &[u16]) -> windows::core::Result<f32> {
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(text, &self.search_format, 10000.0, 100.0)?
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
+        Ok(metrics.width)
+    }
+
+    unsafe fn paint(&mut self) {
+        let mut paint = PAINTSTRUCT::default();
+        let _ = BeginPaint(self.hwnd, &mut paint);
+        if self.ensure_target().is_ok() {
+            self.draw();
+        }
+        let _ = EndPaint(self.hwnd, &paint);
+    }
+
+    unsafe fn draw(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+
+        target.BeginDraw();
+        target.Clear(Some(&BG));
+
+        let size = target.GetSize();
+        self.last_size = size;
+        self.clamp_scroll();
+
+        if let Some(border) = &self.border {
+            let line = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: size.width,
+                bottom: 1.0,
+            };
+            target.FillRectangle(&line, border);
+        }
+
+        let search_rect = D2D_RECT_F {
+            left: PADDING,
+            top: PADDING,
+            right: size.width - PADDING,
+            bottom: PADDING + SEARCH_HEIGHT,
+        };
+        if let Some(panel) = &self.panel {
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: search_rect,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.FillRoundedRectangle(&rounded, panel);
+        }
+
+        let hint: Vec<u16> = if self.query.is_empty() {
+            HINT.encode_utf16().collect()
+        } else {
+            self.query.encode_utf16().collect()
+        };
+        let search_layout = D2D_RECT_F {
+            left: search_rect.left + 12.0,
+            top: search_rect.top,
+            right: search_rect.right - 12.0,
+            bottom: search_rect.bottom,
+        };
+        let search_brush = if self.query.is_empty() {
+            self.muted.as_ref()
+        } else {
+            self.text.as_ref()
+        };
+        if let Some(brush) = search_brush {
+            target.PushAxisAlignedClip(&search_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            target.DrawText(
+                &hint,
+                &self.search_format,
+                &search_layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            target.PopAxisAlignedClip();
+        }
+
+        if !self.query.is_empty() {
+            if let Some(accent) = &self.accent {
+                if let Ok(width) = self.measure(&hint) {
+                    let caret_x = search_layout.left + width + 1.0;
+                    let caret = D2D_RECT_F {
+                        left: caret_x,
+                        top: search_rect.top + 10.0,
+                        right: caret_x + 1.5,
+                        bottom: search_rect.bottom - 10.0,
+                    };
+                    target.FillRectangle(&caret, accent);
+                }
+            }
+        }
+
+        if let Some(border) = &self.border {
+            let separator = D2D_RECT_F {
+                left: PADDING,
+                top: LIST_TOP - PADDING * 0.5,
+                right: size.width - PADDING,
+                bottom: LIST_TOP - PADDING * 0.5 + 1.0,
+            };
+            target.FillRectangle(&separator, border);
+        }
+
+        let visible = self.visible_items().max(1);
+        let start = self.scroll.min(self.filtered.len());
+        let end = (start + visible).min(self.filtered.len());
+
+        for position in start..end {
+            let app_index = self.filtered[position];
+            let row = position - start;
+            let top = LIST_TOP + row as f32 * ITEM_HEIGHT;
+            let rect = D2D_RECT_F {
+                left: PADDING,
+                top,
+                right: size.width - PADDING,
+                bottom: top + ITEM_HEIGHT - 2.0,
+            };
+
+            let selected = position == self.selection;
+            let hovered = self.hovered == Some(position);
+            if selected || hovered {
+                let brush = if selected {
+                    self.active.as_ref()
+                } else {
+                    self.hover.as_ref()
+                };
+                if let Some(brush) = brush {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, brush);
+                }
+            }
+
+            let app = &self.apps[app_index];
+            if let Some(brush) = &self.text {
+                let layout = D2D_RECT_F {
+                    left: rect.left + 48.0,
+                    top: rect.top,
+                    right: rect.right - 10.0,
+                    bottom: rect.bottom,
+                };
+                target.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.DrawText(
+                    &app.name_wide,
+                    &self.item_format,
+                    &layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                target.PopAxisAlignedClip();
+            }
+        }
+
+        if self.filtered.is_empty() {
+            if let Some(muted) = &self.muted {
+                let text: Vec<u16> = EMPTY_HINT.encode_utf16().collect();
+                let layout = D2D_RECT_F {
+                    left: PADDING,
+                    top: LIST_TOP,
+                    right: size.width - PADDING,
+                    bottom: size.height - PADDING,
+                };
+                target.DrawText(
+                    &text,
+                    &self.hint_format,
+                    &layout,
+                    muted,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        for position in start..end {
+            let app_index = self.filtered[position];
+            if !self.apps[app_index].icon_tried {
+                self.apps[app_index].icon = icon_for(&self.apps[app_index].path);
+                self.apps[app_index].icon_tried = true;
+            }
+        }
+
+        self.draw_icons(start, end);
+
+        let _ = target.EndDraw(None, None);
+    }
+
+    unsafe fn draw_icons(&self, start: usize, end: usize) {
+        let Some(gdi) = &self.gdi else {
+            return;
+        };
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+        let scale = dpi / 96.0;
+        let Ok(hdc) = gdi.GetDC(D2D1_DC_INITIALIZE_MODE_COPY) else {
+            return;
+        };
+
+        for position in start..end {
+            let app_index = self.filtered[position];
+            let Some(icon) = self.apps[app_index].icon else {
+                continue;
+            };
+            let row = position - start;
+            let top = LIST_TOP + row as f32 * ITEM_HEIGHT;
+            let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
+            let x = ((PADDING + 14.0) * scale).round() as i32;
+            let y = ((top + (ITEM_HEIGHT - 2.0 - ICON_SIZE) * 0.5) * scale).round() as i32;
+            let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
+        }
+
+        let _ = gdi.ReleaseDC(None);
+    }
+
+    fn mouse_dips(&self, lparam: LPARAM) -> (f32, f32) {
+        let packed = lparam.0 as usize;
+        let x = (packed & 0xFFFF) as u16 as i16 as f32;
+        let y = ((packed >> 16) & 0xFFFF) as u16 as i16 as f32;
+        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 } / 96.0;
+        (x / scale, y / scale)
+    }
+}
+
+unsafe fn launch(app: &AppEntry) {
+    ShellExecuteW(
+        None,
+        w!("open"),
+        PCWSTR(app.path.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        SW_SHOWNORMAL,
+    );
+}
+
+unsafe fn icon_for(path: &[u16]) -> Option<HICON> {
+    let mut info = SHFILEINFOW::default();
+    let result = SHGetFileInfoW(
+        PCWSTR(path.as_ptr()),
+        FILE_ATTRIBUTE_NORMAL,
+        Some(&mut info),
+        size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_LARGEICON,
+    );
+    if result != 0 && !info.hIcon.0.is_null() {
+        Some(info.hIcon)
+    } else {
+        None
+    }
+}
+
+fn load_apps() -> Vec<AppEntry> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for root in start_menu_roots() {
+        walk(&root, 0, &mut entries, &mut seen);
+    }
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
+    entries.truncate(600);
+    entries
+}
+
+fn start_menu_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(programdata) = std::env::var("ProgramData") {
+        roots.push(PathBuf::from(programdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    roots
+}
+
+fn walk(dir: &Path, depth: u32, entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            walk(&path, depth + 1, entries, seen);
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if !extension.eq_ignore_ascii_case("lnk") && !extension.eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name.is_empty() || !seen.insert(name.to_lowercase()) {
+            continue;
+        }
+        entries.push(AppEntry {
+            name: name.to_string(),
+            name_wide: name.encode_utf16().collect(),
+            path: wide_path(&path),
+            icon: None,
+            icon_tried: false,
+        });
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+unsafe fn text_format(
+    factory: &IDWriteFactory,
+    size: f32,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let format = create_format(factory, FONT_PRIMARY, size)
+        .or_else(|_| create_format(factory, FONT_FALLBACK, size))?;
+    format.SetTextAlignment(alignment)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(format)
+}
+
+unsafe fn create_format(
+    factory: &IDWriteFactory,
+    family: PCWSTR,
+    size: f32,
+) -> windows::core::Result<IDWriteTextFormat> {
+    factory.CreateTextFormat(
+        family,
+        None::<&IDWriteFontCollection>,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        LOCALE,
+    )
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+unsafe fn state(hwnd: HWND) -> Option<&'static mut Launcher> {
+    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Launcher;
+    if pointer.is_null() {
+        None
+    } else {
+        Some(&mut *pointer)
+    }
+}
+
+unsafe fn key_matches(key: u16, virtual_key: VIRTUAL_KEY) -> bool {
+    key == virtual_key.0
+}
+
+pub unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => match Launcher::new(hwnd) {
+            Ok(launcher) => {
+                let pointer = Box::into_raw(Box::new(launcher));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
+                LRESULT(0)
+            }
+            Err(_) => LRESULT(-1),
+        },
+        WM_PAINT => {
+            if let Some(launcher) = state(hwnd) {
+                launcher.paint();
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                hide(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            hide(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            if code >= 0x20 && code != 0x7F {
+                if let Some(character) = char::from_u32(code) {
+                    if let Some(launcher) = state(hwnd) {
+                        launcher.query.push(character);
+                        launcher.selection = 0;
+                        launcher.scroll = 0;
+                        launcher.rebuild_filtered();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let key = wparam.0 as u16;
+            let mut handled = true;
+            if let Some(launcher) = state(hwnd) {
+                if key_matches(key, VK_ESCAPE) {
+                    hide(hwnd);
+                } else if key_matches(key, VK_RETURN) {
+                    launcher.launch_selected();
+                } else if key_matches(key, VK_BACK) {
+                    launcher.query.pop();
+                    launcher.selection = 0;
+                    launcher.scroll = 0;
+                    launcher.rebuild_filtered();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key_matches(key, VK_UP) {
+                    launcher.selection = launcher.selection.saturating_sub(1);
+                    launcher.ensure_selection_visible();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key_matches(key, VK_DOWN) {
+                    if !launcher.filtered.is_empty() {
+                        launcher.selection =
+                            (launcher.selection + 1).min(launcher.filtered.len() - 1);
+                    }
+                    launcher.ensure_selection_visible();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key_matches(key, VK_PRIOR) {
+                    launcher.selection = launcher
+                        .selection
+                        .saturating_sub(launcher.visible_items().max(1));
+                    launcher.ensure_selection_visible();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key_matches(key, VK_NEXT) {
+                    let page = launcher.visible_items().max(1);
+                    launcher.selection =
+                        (launcher.selection + page).min(launcher.filtered.len().saturating_sub(1));
+                    launcher.ensure_selection_visible();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key_matches(key, VK_HOME) {
+                    launcher.selection = 0;
+                    launcher.scroll = 0;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if key_matches(key, VK_END) {
+                    launcher.selection = launcher.filtered.len().saturating_sub(1);
+                    launcher.ensure_selection_visible();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    handled = false;
+                }
+            } else {
+                handled = false;
+            }
+            if handled {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(launcher) = state(hwnd) {
+                let (x, y) = launcher.mouse_dips(lparam);
+                let hovered = launcher.item_at(x, y);
+                if hovered != launcher.hovered {
+                    launcher.hovered = hovered;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                if !launcher.tracking_mouse {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut track).is_ok() {
+                        launcher.tracking_mouse = true;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MESSAGE => {
+            if let Some(launcher) = state(hwnd) {
+                launcher.tracking_mouse = false;
+                if launcher.hovered.take().is_some() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(launcher) = state(hwnd) {
+                let (x, y) = launcher.mouse_dips(lparam);
+                if let Some(position) = launcher.item_at(x, y) {
+                    launcher.selection = position;
+                    launcher.launch_selected();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            if let Some(launcher) = state(hwnd) {
+                if delta > 0 {
+                    launcher.scroll = launcher.scroll.saturating_sub(3);
+                } else {
+                    launcher.scroll = launcher.scroll.saturating_add(3);
+                }
+                launcher.clamp_scroll();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Launcher;
+            if !pointer.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(pointer));
+            }
+            LAUNCHER_HWND.store(0, Ordering::Relaxed);
+            VISIBLE.store(false, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;

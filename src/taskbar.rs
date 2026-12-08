@@ -1,33 +1,36 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::HINSTANCE;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, PAINTSTRUCT,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
     APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, Interface, PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const BASE_HEIGHT_DIPS: f32 = 48.0;
 const TIMER_ID: usize = 1;
@@ -86,8 +89,19 @@ const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("en-US");
 
-static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static BARS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static HOOKS: Cell<[isize; 3]> = const { Cell::new([0; 3]) };
+    static PENDING_MONITOR: Cell<isize> = const { Cell::new(0) };
+    static CONFIG: Cell<Config> = const { Cell::new(Config {
+        edge: ABE_BOTTOM,
+        reserve_space: true,
+        height_dips: BASE_HEIGHT_DIPS,
+    }) };
+    static POSITIONING: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -126,14 +140,6 @@ impl Config {
     }
 }
 
-thread_local! {
-    static CONFIG: Cell<Config> = const { Cell::new(Config {
-        edge: ABE_BOTTOM,
-        reserve_space: true,
-        height_dips: BASE_HEIGHT_DIPS,
-    }) };
-}
-
 pub fn set_config(config: Config) {
     CONFIG.with(|slot| slot.set(config));
 }
@@ -145,18 +151,17 @@ fn config() -> Config {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Start,
-    Task(usize),
+    Group(usize),
 }
 
-struct TaskButton {
+struct GroupWindow {
     hwnd: HWND,
     title: String,
     title_wide: Vec<u16>,
     icon: Option<HICON>,
-    rect: D2D_RECT_F,
 }
 
-impl TaskButton {
+impl GroupWindow {
     fn new(hwnd: HWND, title: String, icon: Option<HICON>) -> Self {
         let title_wide = title.encode_utf16().collect();
         Self {
@@ -164,19 +169,51 @@ impl TaskButton {
             title,
             title_wide,
             icon,
-            rect: D2D_RECT_F::default(),
         }
+    }
+}
+
+struct TaskGroup {
+    key: String,
+    windows: Vec<GroupWindow>,
+    last_active: HWND,
+    rect: D2D_RECT_F,
+}
+
+impl TaskGroup {
+    fn contains(&self, hwnd: HWND) -> bool {
+        self.windows.iter().any(|window| window.hwnd == hwnd)
+    }
+
+    fn display_index(&self, foreground: HWND) -> usize {
+        if let Some(index) = self
+            .windows
+            .iter()
+            .position(|window| window.hwnd == foreground)
+        {
+            return index;
+        }
+        if let Some(index) = self
+            .windows
+            .iter()
+            .position(|window| window.hwnd == self.last_active)
+        {
+            return index;
+        }
+        0
     }
 }
 
 struct EnumContext {
     taskbar: HWND,
+    monitor: HMONITOR,
     process_id: u32,
     items: Vec<(HWND, String)>,
 }
 
 pub struct Taskbar {
     hwnd: HWND,
+    monitor: HMONITOR,
     config: Config,
     d2d: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
@@ -190,27 +227,29 @@ pub struct Taskbar {
     accent: Option<ID2D1SolidColorBrush>,
     clock_format: IDWriteTextFormat,
     task_format: IDWriteTextFormat,
+    count_format: IDWriteTextFormat,
     callback_message: u32,
     appbar_registered: bool,
     timer: usize,
     last_clock: String,
-    buttons: Vec<TaskButton>,
+    groups: Vec<TaskGroup>,
     start_rect: D2D_RECT_F,
     foreground: HWND,
     hovered: Option<Hit>,
     tracking_mouse: bool,
-    hooks: [Option<HWINEVENTHOOK>; 2],
 }
 
 impl Taskbar {
-    unsafe fn new(hwnd: HWND, config: Config) -> windows::core::Result<Self> {
+    unsafe fn new(hwnd: HWND, config: Config, monitor: HMONITOR) -> windows::core::Result<Self> {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let clock_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let count_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
 
         Ok(Self {
             hwnd,
+            monitor,
             config,
             d2d,
             target: None,
@@ -224,54 +263,33 @@ impl Taskbar {
             accent: None,
             clock_format,
             task_format,
+            count_format,
             callback_message: RegisterWindowMessageW(w!("RustShellTaskbarAppBar")),
             appbar_registered: false,
             timer: 0,
             last_clock: String::new(),
-            buttons: Vec::new(),
+            groups: Vec::new(),
             start_rect: D2D_RECT_F::default(),
             foreground: HWND::default(),
             hovered: None,
             tracking_mouse: false,
-            hooks: [None, None],
         })
     }
 
     unsafe fn attach(&mut self) {
         self.last_clock = current_clock();
-        TASKBAR_HWND.store(self.hwnd.0 as isize, Ordering::Relaxed);
-        self.install_hooks();
+        BARS.with(|bars| {
+            let mut bars = bars.borrow_mut();
+            if bars.is_empty() {
+                install_hooks();
+            }
+            bars.push(self.hwnd.0 as isize);
+        });
         self.register_appbar();
         self.position();
         self.refresh_windows();
         self.timer = SetTimer(Some(self.hwnd), TIMER_ID, 1000, None);
         let _ = InvalidateRect(Some(self.hwnd), None, false);
-    }
-
-    unsafe fn install_hooks(&mut self) {
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let foreground = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            flags,
-        );
-        let objects = SetWinEventHook(
-            EVENT_OBJECT_CREATE,
-            EVENT_OBJECT_NAMECHANGE,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            flags,
-        );
-        self.hooks = [
-            (!foreground.0.is_null()).then_some(foreground),
-            (!objects.0.is_null()).then_some(objects),
-        ];
     }
 
     unsafe fn register_appbar(&mut self) {
@@ -307,12 +325,11 @@ impl Taskbar {
         let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
         let height = (self.config.height_dips * dpi / 96.0).round().max(24.0) as i32;
 
-        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if !GetMonitorInfoW(self.monitor, &mut info).as_bool() {
             return;
         }
 
@@ -441,6 +458,7 @@ impl Taskbar {
     unsafe fn refresh_windows(&mut self) -> bool {
         let mut context = EnumContext {
             taskbar: self.hwnd,
+            monitor: self.monitor,
             process_id: std::process::id(),
             items: Vec::new(),
         };
@@ -452,36 +470,78 @@ impl Taskbar {
         let foreground = GetForegroundWindow();
         let mut changed = false;
         let mut pending = context.items;
-        let mut next = Vec::with_capacity(pending.len() + self.buttons.len());
+        let mut next: Vec<TaskGroup> = Vec::new();
 
-        // Keep the existing left-to-right order stable; append new windows at the end.
-        for existing in &self.buttons {
-            if let Some(position) = pending.iter().position(|(hwnd, _)| *hwnd == existing.hwnd) {
-                let (hwnd, title) = pending.remove(position);
-                let icon = existing.icon.or_else(|| window_icon(hwnd));
-                if existing.title != title || existing.icon.is_none() != icon.is_none() {
+        // Keep group and window order stable; new entries go to the end.
+        for group in &self.groups {
+            let mut windows = Vec::new();
+            for existing in &group.windows {
+                if let Some(position) = pending.iter().position(|(hwnd, _)| *hwnd == existing.hwnd)
+                {
+                    let (hwnd, title) = pending.remove(position);
+                    if title != existing.title {
+                        changed = true;
+                    }
+                    windows.push(GroupWindow::new(hwnd, title, existing.icon));
+                } else {
                     changed = true;
                 }
-                let mut button = TaskButton::new(hwnd, title, icon);
-                button.rect = existing.rect;
-                next.push(button);
+            }
+            if windows.is_empty() {
+                changed = true;
+                continue;
+            }
+            let mut last_active = group.last_active;
+            if !windows.iter().any(|window| window.hwnd == last_active) {
+                last_active = windows[0].hwnd;
+                changed = true;
+            }
+            next.push(TaskGroup {
+                key: group.key.clone(),
+                windows,
+                last_active,
+                rect: group.rect,
+            });
+        }
+
+        for (hwnd, title) in pending {
+            let key = process_key(hwnd);
+            changed = true;
+            let window = GroupWindow::new(hwnd, title, window_icon(hwnd));
+            if let Some(group) = next.iter_mut().find(|group| group.key == key) {
+                group.windows.push(window);
             } else {
+                next.push(TaskGroup {
+                    key,
+                    windows: vec![window],
+                    last_active: hwnd,
+                    rect: D2D_RECT_F::default(),
+                });
+            }
+        }
+
+        for group in &mut next {
+            if group.contains(foreground) && group.last_active != foreground {
+                group.last_active = foreground;
+                changed = true;
+            }
+            let index = group.display_index(foreground);
+            if group.windows[index].icon.is_none() {
+                group.windows[index].icon = window_icon(group.windows[index].hwnd);
                 changed = true;
             }
         }
 
-        for (hwnd, title) in pending {
+        if next.len() != self.groups.len() {
             changed = true;
-            next.push(TaskButton::new(hwnd, title, window_icon(hwnd)));
         }
-
-        self.buttons = next;
+        self.groups = next;
         if self.foreground != foreground {
             self.foreground = foreground;
             changed = true;
         }
-        if let Some(Hit::Task(index)) = self.hovered {
-            if index >= self.buttons.len() {
+        if let Some(Hit::Group(index)) = self.hovered {
+            if index >= self.groups.len() {
                 self.hovered = None;
             }
         }
@@ -501,9 +561,9 @@ impl Taskbar {
 
         let available_right = (size.width - CLOCK_AREA).max(self.start_rect.right);
         let mut x = self.start_rect.right + BUTTON_GAP;
-        for button in &mut self.buttons {
+        for group in &mut self.groups {
             let right = (x + BUTTON_WIDTH).min(available_right);
-            button.rect = if right - x >= 48.0 {
+            group.rect = if right - x >= 48.0 {
                 D2D_RECT_F {
                     left: x,
                     top,
@@ -554,14 +614,48 @@ impl Taskbar {
 
         self.draw_start(&target, size.height);
 
-        for (index, button) in self.buttons.iter().enumerate() {
-            if button.rect.right <= button.rect.left {
+        for (index, group) in self.groups.iter().enumerate() {
+            if group.rect.right <= group.rect.left {
                 continue;
             }
-            let active = button.hwnd == self.foreground;
-            let hovered = self.hovered == Some(Hit::Task(index));
-            self.fill_button(&target, button.rect, active, hovered);
-            self.draw_task_text(&target, button, active, size.height);
+            let active = group.contains(self.foreground);
+            let hovered = self.hovered == Some(Hit::Group(index));
+            self.fill_button(&target, group.rect, active, hovered);
+
+            let display = &group.windows[group.display_index(self.foreground)];
+            let title_right = if group.windows.len() > 1 {
+                group.rect.right - 30.0
+            } else {
+                group.rect.right - 8.0
+            };
+            self.draw_group_text(
+                &target,
+                group.rect,
+                display,
+                title_right,
+                active,
+                size.height,
+            );
+
+            if group.windows.len() > 1 {
+                let count: Vec<u16> = group.windows.len().to_string().encode_utf16().collect();
+                if let Some(muted) = &self.muted {
+                    let layout = D2D_RECT_F {
+                        left: group.rect.right - 28.0,
+                        top: 0.0,
+                        right: group.rect.right - 8.0,
+                        bottom: size.height,
+                    };
+                    target.DrawText(
+                        &count,
+                        &self.count_format,
+                        &layout,
+                        muted,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
         }
 
         self.draw_icons();
@@ -612,7 +706,8 @@ impl Taskbar {
     }
 
     unsafe fn draw_start(&self, target: &ID2D1HwndRenderTarget, height: f32) {
-        if self.hovered == Some(Hit::Start) {
+        let highlighted = self.hovered == Some(Hit::Start) || crate::launcher::is_open();
+        if highlighted {
             if let Some(brush) = &self.hover {
                 let rounded = D2D1_ROUNDED_RECT {
                     rect: self.start_rect,
@@ -647,10 +742,12 @@ impl Taskbar {
         }
     }
 
-    unsafe fn draw_task_text(
+    unsafe fn draw_group_text(
         &self,
         target: &ID2D1HwndRenderTarget,
-        button: &TaskButton,
+        rect: D2D_RECT_F,
+        window: &GroupWindow,
+        right: f32,
         active: bool,
         height: f32,
     ) {
@@ -663,17 +760,23 @@ impl Taskbar {
             return;
         };
         let layout = D2D_RECT_F {
-            left: button.rect.left + 36.0,
+            left: rect.left + 36.0,
             top: 0.0,
-            right: button.rect.right - 8.0,
+            right,
             bottom: height,
         };
         if layout.right <= layout.left {
             return;
         }
-        target.PushAxisAlignedClip(&button.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let clip = D2D_RECT_F {
+            left: rect.left + 4.0,
+            top: rect.top,
+            right,
+            bottom: rect.bottom,
+        };
+        target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         target.DrawText(
-            &button.title_wide,
+            &window.title_wide,
             &self.task_format,
             &layout,
             brush,
@@ -693,16 +796,17 @@ impl Taskbar {
             return;
         };
 
-        for button in &self.buttons {
-            if button.rect.right <= button.rect.left {
+        for group in &self.groups {
+            if group.rect.right <= group.rect.left {
                 continue;
             }
-            let Some(icon) = button.icon else {
+            let display = &group.windows[group.display_index(self.foreground)];
+            let Some(icon) = display.icon else {
                 continue;
             };
             let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
-            let x = ((button.rect.left + 8.0) * scale).round() as i32;
-            let center_y = (button.rect.top + button.rect.bottom) * 0.5;
+            let x = ((group.rect.left + 8.0) * scale).round() as i32;
+            let center_y = (group.rect.top + group.rect.bottom) * 0.5;
             let y = ((center_y - ICON_SIZE * 0.5) * scale).round() as i32;
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
@@ -722,12 +826,45 @@ impl Taskbar {
         if contains(self.start_rect, x, y) {
             return Some(Hit::Start);
         }
-        for (index, button) in self.buttons.iter().enumerate() {
-            if button.rect.right > button.rect.left && contains(button.rect, x, y) {
-                return Some(Hit::Task(index));
+        for (index, group) in self.groups.iter().enumerate() {
+            if group.rect.right > group.rect.left && contains(group.rect, x, y) {
+                return Some(Hit::Group(index));
             }
         }
         None
+    }
+
+    unsafe fn activate_group(&mut self, index: usize) {
+        let Some(group) = self.groups.get(index) else {
+            return;
+        };
+        let members: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
+        if members.is_empty() {
+            return;
+        }
+
+        let foreground = GetForegroundWindow();
+        if let Some(position) = members.iter().position(|hwnd| *hwnd == foreground) {
+            if members.len() == 1 {
+                activate_window(members[0]);
+            } else {
+                let next = members[(position + 1) % members.len()];
+                if let Some(group) = self.groups.get_mut(index) {
+                    group.last_active = next;
+                }
+                activate_window(next);
+            }
+            return;
+        }
+
+        let mut target = group.last_active;
+        if !members.contains(&target) {
+            target = members[0];
+        }
+        if let Some(group) = self.groups.get_mut(index) {
+            group.last_active = target;
+        }
+        activate_window(target);
     }
 
     fn refresh_clock(&mut self) -> bool {
@@ -744,10 +881,14 @@ impl Taskbar {
 impl Drop for Taskbar {
     fn drop(&mut self) {
         unsafe {
-            for hook in self.hooks.iter().flatten() {
-                let _ = UnhookWinEvent(*hook);
+            let last = BARS.with(|bars| {
+                let mut bars = bars.borrow_mut();
+                bars.retain(|hwnd| *hwnd != self.hwnd.0 as isize);
+                bars.is_empty()
+            });
+            if last {
+                remove_hooks();
             }
-            TASKBAR_HWND.store(0, Ordering::Relaxed);
             if self.timer != 0 {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID);
                 self.timer = 0;
@@ -778,12 +919,103 @@ impl Drop for PositionGuard {
     }
 }
 
-thread_local! {
-    static POSITIONING: Cell<bool> = const { Cell::new(false) };
-}
-
 fn contains(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+unsafe fn close_all_bars() {
+    let bars: Vec<isize> = BARS.with(|bars| bars.borrow().clone());
+    for target in bars {
+        let _ = DestroyWindow(HWND(target as *mut _));
+    }
+}
+
+unsafe fn install_hooks() {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let foreground = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        flags,
+    );
+    let objects = SetWinEventHook(
+        EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_NAMECHANGE,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        flags,
+    );
+    let moves = SetWinEventHook(
+        EVENT_SYSTEM_MOVESIZEEND,
+        EVENT_SYSTEM_MOVESIZEEND,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        flags,
+    );
+    HOOKS.with(|hooks| hooks.set([foreground.0 as isize, objects.0 as isize, moves.0 as isize]));
+}
+
+unsafe fn remove_hooks() {
+    let hooks = HOOKS.with(|hooks| hooks.replace([0; 3]));
+    for value in hooks {
+        if value != 0 {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(value as *mut _));
+        }
+    }
+}
+
+pub unsafe fn enumerate_monitors() -> Vec<HMONITOR> {
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    let result = EnumDisplayMonitors(
+        None,
+        None,
+        Some(collect_monitor),
+        LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize),
+    );
+    if !result.as_bool() || monitors.is_empty() {
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if !primary.0.is_null() {
+            monitors.push(primary);
+        }
+    }
+    monitors
+}
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let monitors = &mut *(lparam.0 as *mut Vec<HMONITOR>);
+    monitors.push(monitor);
+    BOOL(1)
+}
+
+pub unsafe fn create_window(monitor: HMONITOR) -> windows::core::Result<HWND> {
+    PENDING_MONITOR.with(|slot| slot.set(monitor.0 as isize));
+    let instance = GetModuleHandleW(None)?;
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        crate::CLASS_NAME,
+        crate::WINDOW_TITLE,
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        Some(HINSTANCE(instance.0)),
+        None,
+    )
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -798,6 +1030,10 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         || bounds.right <= bounds.left
         || bounds.bottom <= bounds.top
     {
+        return BOOL(1);
+    }
+
+    if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 != context.monitor.0 {
         return BOOL(1);
     }
 
@@ -859,6 +1095,35 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+unsafe fn process_key(hwnd: HWND) -> String {
+    let mut class_buffer = [0u16; 256];
+    let class_len = GetClassNameW(hwnd, &mut class_buffer);
+    if class_len > 0 {
+        let class = String::from_utf16_lossy(&class_buffer[..class_len as usize]);
+        if class == "ApplicationFrameWindow" {
+            return format!("hwnd:{}", hwnd.0 as isize);
+        }
+    }
+
+    let mut process_id = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+    if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) {
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(process);
+        if result.is_ok() {
+            return String::from_utf16_lossy(&buffer[..size as usize]).to_lowercase();
+        }
+    }
+    format!("pid:{process_id}")
+}
+
 unsafe fn window_icon(hwnd: HWND) -> Option<HICON> {
     for icon_type in [ICON_BIG, ICON_SMALL] {
         let mut result: usize = 0;
@@ -906,22 +1171,25 @@ unsafe extern "system" fn win_event_proc(
             | EVENT_OBJECT_HIDE
             | EVENT_OBJECT_NAMECHANGE
             | EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MOVESIZEEND
     ) {
         return;
     }
 
-    let target = TASKBAR_HWND.load(Ordering::Relaxed);
-    if target == 0 || hwnd.0 as isize == target {
+    let targets: Vec<isize> = BARS.with(|bars| bars.borrow().clone());
+    if targets.is_empty() || targets.contains(&(hwnd.0 as isize)) {
         return;
     }
 
     if !REFRESH_PENDING.swap(true, Ordering::Relaxed) {
-        let _ = PostMessageW(
-            Some(HWND(target as *mut _)),
-            WM_APP_REFRESH,
-            WPARAM(0),
-            LPARAM(0),
-        );
+        for target in targets {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_APP_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -932,7 +1200,11 @@ unsafe fn activate_window(target: HWND) {
 
     let foreground = GetForegroundWindow();
     if target == foreground {
-        let _ = ShowWindow(target, SW_MINIMIZE);
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(target, SW_MINIMIZE);
+        }
         return;
     }
 
@@ -958,36 +1230,6 @@ unsafe fn activate_window(target: HWND) {
             let _ = AttachThreadInput(current_thread, foreground_thread, false);
         }
     }
-}
-
-unsafe fn open_start_menu() {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LWIN,
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LWIN,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-    ];
-    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
 }
 
 fn current_clock() -> String {
@@ -1052,7 +1294,15 @@ pub unsafe extern "system" fn wndproc(
     match message {
         WM_CREATE => {
             let configuration = config();
-            match Taskbar::new(hwnd, configuration) {
+            let monitor = {
+                let value = PENDING_MONITOR.with(|slot| slot.get());
+                if value == 0 {
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+                } else {
+                    HMONITOR(value as *mut _)
+                }
+            };
+            match Taskbar::new(hwnd, configuration, monitor) {
                 Ok(taskbar) => {
                     let pointer = Box::into_raw(Box::new(taskbar));
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
@@ -1121,12 +1371,17 @@ pub unsafe extern "system" fn wndproc(
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
                 match taskbar.hit_test(x, y) {
-                    Some(Hit::Start) => open_start_menu(),
-                    Some(Hit::Task(index)) => {
-                        if let Some(button) = taskbar.buttons.get(index) {
-                            activate_window(button.hwnd);
+                    Some(Hit::Start) => {
+                        let mut bar = RECT::default();
+                        if GetWindowRect(hwnd, &mut bar).is_ok() {
+                            crate::launcher::toggle(crate::launcher::Anchor {
+                                bar,
+                                edge: taskbar.config.edge,
+                                dpi: GetDpiForWindow(hwnd),
+                            });
                         }
                     }
+                    Some(Hit::Group(index)) => taskbar.activate_group(index),
                     None => {}
                 }
             }
@@ -1143,8 +1398,8 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_RBUTTONUP => {
-            let _ = DestroyWindow(hwnd);
+        WM_CLOSE | WM_RBUTTONUP => {
+            close_all_bars();
             LRESULT(0)
         }
         WM_DESTROY => {
