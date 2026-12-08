@@ -13,15 +13,17 @@ Early development. The first component being built is a custom **taskbar**.
 - Lazy-loaded modules instead of a tree of always-on helper processes.
 - Measured RAM/CPU budget per module.
 
-## Taskbar (milestone 1)
+## Taskbar (milestone 2)
 
-The first component is a taskbar that:
-
-- registers as a Windows **AppBar** and reserves screen space (bottom edge by default),
-- renders with **Direct2D / DirectWrite** — no WebView, no HTML,
-- shows a clock and repaints only when the displayed minute changes,
-- handles DPI and display changes,
-- exits on right-click.
+- Registers as a Windows **AppBar** and reserves screen space (bottom edge by default).
+- Renders with **Direct2D / DirectWrite** — no WebView, no HTML.
+- **Start button** (accent glyph) opens the native Start menu; placeholder for the future custom launcher.
+- **Window buttons** for every taskbar-eligible window, with icons from `WM_GETICON` / the window class, drawn through a GDI-compatible Direct2D target.
+- Clicking the active button minimizes it; clicking another window restores and activates it (`SwitchToThisWindow`).
+- Hover highlight, DPI and display-change handling.
+- Event-driven: `SetWinEventHook` (foreground, create, destroy, show, hide, title change) triggers a coalesced refresh; the 1 Hz timer repaints only when the displayed minute changes.
+- No branding label on the bar — Start, window buttons and the clock only.
+- Right-click exits and releases the reserved screen space.
 
 Run it:
 
@@ -35,7 +37,7 @@ cargo run --release
 | `--overlay`    | do not reserve screen space (floating bar)      |
 | `--height=48`  | bar height in DIPs, clamped to 24–96            |
 
-Measured on Windows 11, i7-12650H, 1920×1080 @ 100%: **~38 MB private RAM, 4 threads, 0.000% idle CPU** (10 s sample). Explorer's taskbar stays visible during development; RustShell docks directly above it and reserves 48 px.
+Measured on Windows 11, i7-12650H, 1920×1080 @ 100%: **~36 MB private RAM, 7 threads, 0.000% idle CPU** (30 s sample with window hooks active). Explorer's taskbar stays visible during development; RustShell docks directly above it and reserves 48 px.
 
 ## Build
 

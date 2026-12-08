@@ -2,27 +2,42 @@
 
 use std::cell::Cell;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN,
+};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
     APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, w};
 
 const BASE_HEIGHT_DIPS: f32 = 48.0;
 const TIMER_ID: usize = 1;
+const START_WIDTH: f32 = 40.0;
+const BUTTON_WIDTH: f32 = 160.0;
+const BUTTON_GAP: f32 = 4.0;
+const ICON_SIZE: f32 = 20.0;
+const CLOCK_AREA: f32 = 84.0;
+const WM_APP_REFRESH: u32 = WM_APP + 1;
+const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 
 const BG: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.098,
@@ -36,9 +51,21 @@ const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
     b: 0.23,
     a: 1.0,
 };
+const HOVER: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.16,
+    g: 0.17,
+    b: 0.19,
+    a: 1.0,
+};
+const ACTIVE: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.21,
+    g: 0.22,
+    b: 0.25,
+    a: 1.0,
+};
 const TEXT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.96,
-    g: 0.96,
+    r: 0.95,
+    g: 0.95,
     b: 0.96,
     a: 1.0,
 };
@@ -48,10 +75,19 @@ const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
     b: 0.78,
     a: 1.0,
 };
+const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.30,
+    g: 0.76,
+    b: 1.0,
+    a: 1.0,
+};
 
 const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("en-US");
+
+static TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -106,21 +142,64 @@ fn config() -> Config {
     CONFIG.with(|slot| slot.get())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    Start,
+    Task(usize),
+}
+
+struct TaskButton {
+    hwnd: HWND,
+    title: String,
+    title_wide: Vec<u16>,
+    icon: Option<HICON>,
+    rect: D2D_RECT_F,
+}
+
+impl TaskButton {
+    fn new(hwnd: HWND, title: String, icon: Option<HICON>) -> Self {
+        let title_wide = title.encode_utf16().collect();
+        Self {
+            hwnd,
+            title,
+            title_wide,
+            icon,
+            rect: D2D_RECT_F::default(),
+        }
+    }
+}
+
+struct EnumContext {
+    taskbar: HWND,
+    process_id: u32,
+    items: Vec<(HWND, String)>,
+}
+
 pub struct Taskbar {
     hwnd: HWND,
     config: Config,
     d2d: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
+    gdi: Option<ID2D1GdiInteropRenderTarget>,
     background: Option<ID2D1SolidColorBrush>,
     border: Option<ID2D1SolidColorBrush>,
     text: Option<ID2D1SolidColorBrush>,
     muted: Option<ID2D1SolidColorBrush>,
+    hover: Option<ID2D1SolidColorBrush>,
+    active: Option<ID2D1SolidColorBrush>,
+    accent: Option<ID2D1SolidColorBrush>,
     clock_format: IDWriteTextFormat,
-    label_format: IDWriteTextFormat,
+    task_format: IDWriteTextFormat,
     callback_message: u32,
     appbar_registered: bool,
     timer: usize,
     last_clock: String,
+    buttons: Vec<TaskButton>,
+    start_rect: D2D_RECT_F,
+    foreground: HWND,
+    hovered: Option<Hit>,
+    tracking_mouse: bool,
+    hooks: [Option<HWINEVENTHOOK>; 2],
 }
 
 impl Taskbar {
@@ -128,32 +207,71 @@ impl Taskbar {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let clock_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        let label_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
 
         Ok(Self {
             hwnd,
             config,
             d2d,
             target: None,
+            gdi: None,
             background: None,
             border: None,
             text: None,
             muted: None,
+            hover: None,
+            active: None,
+            accent: None,
             clock_format,
-            label_format,
+            task_format,
             callback_message: RegisterWindowMessageW(w!("RustShellTaskbarAppBar")),
             appbar_registered: false,
             timer: 0,
             last_clock: String::new(),
+            buttons: Vec::new(),
+            start_rect: D2D_RECT_F::default(),
+            foreground: HWND::default(),
+            hovered: None,
+            tracking_mouse: false,
+            hooks: [None, None],
         })
     }
 
     unsafe fn attach(&mut self) {
         self.last_clock = current_clock();
+        TASKBAR_HWND.store(self.hwnd.0 as isize, Ordering::Relaxed);
+        self.install_hooks();
         self.register_appbar();
         self.position();
+        self.refresh_windows();
         self.timer = SetTimer(Some(self.hwnd), TIMER_ID, 1000, None);
         let _ = InvalidateRect(Some(self.hwnd), None, false);
+    }
+
+    unsafe fn install_hooks(&mut self) {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let foreground = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        let objects = SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_NAMECHANGE,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        );
+        self.hooks = [
+            (!foreground.0.is_null()).then_some(foreground),
+            (!objects.0.is_null()).then_some(objects),
+        ];
     }
 
     unsafe fn register_appbar(&mut self) {
@@ -269,6 +387,7 @@ impl Taskbar {
         }
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
+
     unsafe fn ensure_target(&mut self) -> windows::core::Result<()> {
         let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
         let mut client = RECT::default();
@@ -286,7 +405,7 @@ impl Taskbar {
                     },
                     dpiX: dpi,
                     dpiY: dpi,
-                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                     minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
                 };
                 let hwnd_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -301,6 +420,10 @@ impl Taskbar {
                 self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
                 self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
+                self.hover = Some(target.CreateSolidColorBrush(&HOVER, None)?);
+                self.active = Some(target.CreateSolidColorBrush(&ACTIVE, None)?);
+                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
                 self.target = Some(target);
             }
             Some(target) => {
@@ -315,6 +438,90 @@ impl Taskbar {
         Ok(())
     }
 
+    unsafe fn refresh_windows(&mut self) -> bool {
+        let mut context = EnumContext {
+            taskbar: self.hwnd,
+            process_id: std::process::id(),
+            items: Vec::new(),
+        };
+        let _ = EnumWindows(
+            Some(enum_window),
+            LPARAM(&mut context as *mut EnumContext as isize),
+        );
+
+        let foreground = GetForegroundWindow();
+        let mut changed = false;
+        let mut pending = context.items;
+        let mut next = Vec::with_capacity(pending.len() + self.buttons.len());
+
+        // Keep the existing left-to-right order stable; append new windows at the end.
+        for existing in &self.buttons {
+            if let Some(position) = pending.iter().position(|(hwnd, _)| *hwnd == existing.hwnd) {
+                let (hwnd, title) = pending.remove(position);
+                let icon = existing.icon.or_else(|| window_icon(hwnd));
+                if existing.title != title || existing.icon.is_none() != icon.is_none() {
+                    changed = true;
+                }
+                let mut button = TaskButton::new(hwnd, title, icon);
+                button.rect = existing.rect;
+                next.push(button);
+            } else {
+                changed = true;
+            }
+        }
+
+        for (hwnd, title) in pending {
+            changed = true;
+            next.push(TaskButton::new(hwnd, title, window_icon(hwnd)));
+        }
+
+        self.buttons = next;
+        if self.foreground != foreground {
+            self.foreground = foreground;
+            changed = true;
+        }
+        if let Some(Hit::Task(index)) = self.hovered {
+            if index >= self.buttons.len() {
+                self.hovered = None;
+            }
+        }
+
+        changed
+    }
+
+    fn layout(&mut self, size: D2D_SIZE_F) {
+        let top = 4.0;
+        let bottom = (size.height - 4.0).max(top);
+        self.start_rect = D2D_RECT_F {
+            left: 6.0,
+            top,
+            right: 6.0 + START_WIDTH,
+            bottom,
+        };
+
+        let available_right = (size.width - CLOCK_AREA).max(self.start_rect.right);
+        let mut x = self.start_rect.right + BUTTON_GAP;
+        for button in &mut self.buttons {
+            let right = (x + BUTTON_WIDTH).min(available_right);
+            button.rect = if right - x >= 48.0 {
+                D2D_RECT_F {
+                    left: x,
+                    top,
+                    right,
+                    bottom,
+                }
+            } else {
+                D2D_RECT_F {
+                    left: x,
+                    top,
+                    right: x,
+                    bottom,
+                }
+            };
+            x = right + BUTTON_GAP;
+        }
+    }
+
     unsafe fn paint(&mut self) {
         let mut paint = PAINTSTRUCT::default();
         let _ = BeginPaint(self.hwnd, &mut paint);
@@ -324,8 +531,8 @@ impl Taskbar {
         let _ = EndPaint(self.hwnd, &paint);
     }
 
-    unsafe fn draw(&self) {
-        let Some(target) = &self.target else {
+    unsafe fn draw(&mut self) {
+        let Some(target) = self.target.clone() else {
             return;
         };
 
@@ -333,6 +540,8 @@ impl Taskbar {
         target.Clear(Some(&BG));
 
         let size = target.GetSize();
+        self.layout(size);
+
         if let Some(border) = &self.border {
             let line = D2D_RECT_F {
                 left: 0.0,
@@ -343,32 +552,26 @@ impl Taskbar {
             target.FillRectangle(&line, border);
         }
 
-        let middle = (size.width * 0.5).max(1.0);
+        self.draw_start(&target, size.height);
 
-        if let Some(text) = &self.text {
-            let label: Vec<u16> = "RustShell".encode_utf16().collect();
-            let layout = D2D_RECT_F {
-                left: 16.0,
-                top: 0.0,
-                right: middle,
-                bottom: size.height,
-            };
-            target.DrawText(
-                &label,
-                &self.label_format,
-                &layout,
-                text,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+        for (index, button) in self.buttons.iter().enumerate() {
+            if button.rect.right <= button.rect.left {
+                continue;
+            }
+            let active = button.hwnd == self.foreground;
+            let hovered = self.hovered == Some(Hit::Task(index));
+            self.fill_button(&target, button.rect, active, hovered);
+            self.draw_task_text(&target, button, active, size.height);
         }
+
+        self.draw_icons();
 
         if let Some(muted) = &self.muted {
             let clock: Vec<u16> = self.last_clock.encode_utf16().collect();
             let layout = D2D_RECT_F {
-                left: middle,
+                left: (size.width - CLOCK_AREA).max(0.0),
                 top: 0.0,
-                right: (size.width - 16.0).max(middle),
+                right: (size.width - 16.0).max(0.0),
                 bottom: size.height,
             };
             target.DrawText(
@@ -382,6 +585,149 @@ impl Taskbar {
         }
 
         let _ = target.EndDraw(None, None);
+    }
+
+    unsafe fn fill_button(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        active: bool,
+        hovered: bool,
+    ) {
+        let brush = if active {
+            self.active.as_ref()
+        } else if hovered {
+            self.hover.as_ref()
+        } else {
+            None
+        };
+        if let Some(brush) = brush {
+            let rounded = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            target.FillRoundedRectangle(&rounded, brush);
+        }
+    }
+
+    unsafe fn draw_start(&self, target: &ID2D1HwndRenderTarget, height: f32) {
+        if self.hovered == Some(Hit::Start) {
+            if let Some(brush) = &self.hover {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: self.start_rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                target.FillRoundedRectangle(&rounded, brush);
+            }
+        }
+
+        if let Some(brush) = &self.accent {
+            let square = 7.0;
+            let gap = 2.0;
+            let center_x = (self.start_rect.left + self.start_rect.right) * 0.5;
+            let center_y = height * 0.5;
+            let origin_x = center_x - square - gap * 0.5;
+            let origin_y = center_y - square - gap * 0.5;
+            for (dx, dy) in [
+                (0.0f32, 0.0f32),
+                (square + gap, 0.0),
+                (0.0, square + gap),
+                (square + gap, square + gap),
+            ] {
+                let rect = D2D_RECT_F {
+                    left: origin_x + dx,
+                    top: origin_y + dy,
+                    right: origin_x + dx + square,
+                    bottom: origin_y + dy + square,
+                };
+                target.FillRectangle(&rect, brush);
+            }
+        }
+    }
+
+    unsafe fn draw_task_text(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        button: &TaskButton,
+        active: bool,
+        height: f32,
+    ) {
+        let brush = if active {
+            self.text.as_ref()
+        } else {
+            self.muted.as_ref()
+        };
+        let Some(brush) = brush else {
+            return;
+        };
+        let layout = D2D_RECT_F {
+            left: button.rect.left + 36.0,
+            top: 0.0,
+            right: button.rect.right - 8.0,
+            bottom: height,
+        };
+        if layout.right <= layout.left {
+            return;
+        }
+        target.PushAxisAlignedClip(&button.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        target.DrawText(
+            &button.title_wide,
+            &self.task_format,
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+        target.PopAxisAlignedClip();
+    }
+
+    unsafe fn draw_icons(&self) {
+        let Some(gdi) = &self.gdi else {
+            return;
+        };
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+        let scale = dpi / 96.0;
+        let Ok(hdc) = gdi.GetDC(D2D1_DC_INITIALIZE_MODE_COPY) else {
+            return;
+        };
+
+        for button in &self.buttons {
+            if button.rect.right <= button.rect.left {
+                continue;
+            }
+            let Some(icon) = button.icon else {
+                continue;
+            };
+            let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
+            let x = ((button.rect.left + 8.0) * scale).round() as i32;
+            let center_y = (button.rect.top + button.rect.bottom) * 0.5;
+            let y = ((center_y - ICON_SIZE * 0.5) * scale).round() as i32;
+            let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
+        }
+
+        let _ = gdi.ReleaseDC(None);
+    }
+
+    fn mouse_dips(&self, lparam: LPARAM) -> (f32, f32) {
+        let packed = lparam.0 as usize;
+        let x = (packed & 0xFFFF) as u16 as i16 as f32;
+        let y = ((packed >> 16) & 0xFFFF) as u16 as i16 as f32;
+        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 } / 96.0;
+        (x / scale, y / scale)
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        if contains(self.start_rect, x, y) {
+            return Some(Hit::Start);
+        }
+        for (index, button) in self.buttons.iter().enumerate() {
+            if button.rect.right > button.rect.left && contains(button.rect, x, y) {
+                return Some(Hit::Task(index));
+            }
+        }
+        None
     }
 
     fn refresh_clock(&mut self) -> bool {
@@ -398,6 +744,10 @@ impl Taskbar {
 impl Drop for Taskbar {
     fn drop(&mut self) {
         unsafe {
+            for hook in self.hooks.iter().flatten() {
+                let _ = UnhookWinEvent(*hook);
+            }
+            TASKBAR_HWND.store(0, Ordering::Relaxed);
             if self.timer != 0 {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID);
                 self.timer = 0;
@@ -405,6 +755,236 @@ impl Drop for Taskbar {
             self.unregister_appbar();
         }
     }
+}
+
+struct PositionGuard;
+
+impl PositionGuard {
+    fn enter() -> Option<Self> {
+        POSITIONING.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for PositionGuard {
+    fn drop(&mut self) {
+        POSITIONING.with(|flag| flag.set(false));
+    }
+}
+
+thread_local! {
+    static POSITIONING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn contains(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let context = &mut *(lparam.0 as *mut EnumContext);
+
+    if hwnd == context.taskbar || !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let mut process_id = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+    if process_id == context.process_id {
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+        return BOOL(1);
+    }
+    let owned = GetWindow(hwnd, GW_OWNER)
+        .map(|owner| !owner.is_invalid())
+        .unwrap_or(false);
+    if owned && ex_style & WS_EX_APPWINDOW.0 == 0 {
+        return BOOL(1);
+    }
+
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+
+    let mut class_buffer = [0u16; 256];
+    let class_len = GetClassNameW(hwnd, &mut class_buffer);
+    if class_len > 0 {
+        let class = String::from_utf16_lossy(&class_buffer[..class_len as usize]);
+        if matches!(
+            class.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+        ) {
+            return BOOL(1);
+        }
+    }
+
+    let mut title_buffer = [0u16; 512];
+    let copied = GetWindowTextW(hwnd, &mut title_buffer);
+    if copied <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&title_buffer[..copied as usize])
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return BOOL(1);
+    }
+
+    context.items.push((hwnd, title));
+    BOOL(1)
+}
+
+unsafe fn window_icon(hwnd: HWND) -> Option<HICON> {
+    for icon_type in [ICON_BIG, ICON_SMALL] {
+        let mut result: usize = 0;
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(icon_type as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            50,
+            Some(&mut result),
+        );
+        if result != 0 {
+            return Some(HICON(result as *mut _));
+        }
+    }
+
+    for index in [GCLP_HICON, GCLP_HICONSM] {
+        let handle = GetClassLongPtrW(hwnd, index);
+        if handle != 0 {
+            return Some(HICON(handle as *mut _));
+        }
+    }
+
+    LoadIconW(None, IDI_APPLICATION).ok()
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || id_child != 0 {
+        return;
+    }
+    if !matches!(
+        event,
+        EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_NAMECHANGE
+            | EVENT_SYSTEM_FOREGROUND
+    ) {
+        return;
+    }
+
+    let target = TASKBAR_HWND.load(Ordering::Relaxed);
+    if target == 0 || hwnd.0 as isize == target {
+        return;
+    }
+
+    if !REFRESH_PENDING.swap(true, Ordering::Relaxed) {
+        let _ = PostMessageW(
+            Some(HWND(target as *mut _)),
+            WM_APP_REFRESH,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+unsafe fn activate_window(target: HWND) {
+    if target.is_invalid() {
+        return;
+    }
+
+    let foreground = GetForegroundWindow();
+    if target == foreground {
+        let _ = ShowWindow(target, SW_MINIMIZE);
+        return;
+    }
+
+    if IsIconic(target).as_bool() {
+        let _ = ShowWindow(target, SW_RESTORE);
+    }
+
+    // SwitchToThisWindow ignores the foreground lock, so a click on the
+    // taskbar behaves like Alt+Tab even though this process is in the
+    // background.
+    SwitchToThisWindow(target, true);
+
+    if GetForegroundWindow() != target {
+        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let current_thread = GetCurrentThreadId();
+        let mut attached = false;
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            attached = AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+        }
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+    }
+}
+
+unsafe fn open_start_menu() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
+fn current_clock() -> String {
+    let time = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}", time.wHour, time.wMinute)
 }
 
 unsafe fn text_format(
@@ -434,36 +1014,6 @@ unsafe fn create_format(
         size,
         LOCALE,
     )
-}
-
-struct PositionGuard;
-
-impl PositionGuard {
-    fn enter() -> Option<Self> {
-        POSITIONING.with(|flag| {
-            if flag.get() {
-                None
-            } else {
-                flag.set(true);
-                Some(Self)
-            }
-        })
-    }
-}
-
-impl Drop for PositionGuard {
-    fn drop(&mut self) {
-        POSITIONING.with(|flag| flag.set(false));
-    }
-}
-
-thread_local! {
-    static POSITIONING: Cell<bool> = const { Cell::new(false) };
-}
-
-fn current_clock() -> String {
-    let time = unsafe { GetLocalTime() };
-    format!("{:02}:{:02}", time.wHour, time.wMinute)
 }
 
 unsafe fn state(hwnd: HWND) -> Option<&'static mut Taskbar> {
@@ -515,6 +1065,61 @@ pub unsafe extern "system" fn wndproc(
                     if taskbar.refresh_clock() {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_REFRESH => {
+            REFRESH_PENDING.store(false, Ordering::Relaxed);
+            if let Some(taskbar) = state(hwnd) {
+                if taskbar.refresh_windows() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(taskbar) = state(hwnd) {
+                let (x, y) = taskbar.mouse_dips(lparam);
+                let hit = taskbar.hit_test(x, y);
+                if hit != taskbar.hovered {
+                    taskbar.hovered = hit;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                if !taskbar.tracking_mouse {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut track).is_ok() {
+                        taskbar.tracking_mouse = true;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MESSAGE => {
+            if let Some(taskbar) = state(hwnd) {
+                taskbar.tracking_mouse = false;
+                if taskbar.hovered.take().is_some() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(taskbar) = state(hwnd) {
+                let (x, y) = taskbar.mouse_dips(lparam);
+                match taskbar.hit_test(x, y) {
+                    Some(Hit::Start) => open_start_menu(),
+                    Some(Hit::Task(index)) => {
+                        if let Some(button) = taskbar.buttons.get(index) {
+                            activate_window(button.hwnd);
+                        }
+                    }
+                    None => {}
                 }
             }
             LRESULT(0)
