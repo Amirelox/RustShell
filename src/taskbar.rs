@@ -265,7 +265,7 @@ impl Taskbar {
         }
 
         if let Some(target) = &self.target {
-            let _ = target.SetDpi(dpi, dpi);
+            target.SetDpi(dpi, dpi);
         }
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
@@ -308,7 +308,7 @@ impl Taskbar {
                 if size.width != width || size.height != height {
                     target.Resize(&D2D_SIZE_U { width, height })?;
                 }
-                let _ = target.SetDpi(dpi, dpi);
+                target.SetDpi(dpi, dpi);
             }
         }
 
@@ -330,7 +330,7 @@ impl Taskbar {
         };
 
         target.BeginDraw();
-        let _ = target.Clear(Some(&BG));
+        target.Clear(Some(&BG));
 
         let size = target.GetSize();
         if let Some(border) = &self.border {
@@ -340,7 +340,7 @@ impl Taskbar {
                 right: size.width,
                 bottom: 1.0,
             };
-            let _ = target.FillRectangle(&line, border);
+            target.FillRectangle(&line, border);
         }
 
         let middle = (size.width * 0.5).max(1.0);
@@ -353,7 +353,7 @@ impl Taskbar {
                 right: middle,
                 bottom: size.height,
             };
-            let _ = target.DrawText(
+            target.DrawText(
                 &label,
                 &self.label_format,
                 &layout,
@@ -371,7 +371,7 @@ impl Taskbar {
                 right: (size.width - 16.0).max(middle),
                 bottom: size.height,
             };
-            let _ = target.DrawText(
+            target.DrawText(
                 &clock,
                 &self.clock_format,
                 &layout,
