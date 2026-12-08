@@ -793,6 +793,14 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
+    let mut bounds = RECT::default();
+    if GetWindowRect(hwnd, &mut bounds).is_err()
+        || bounds.right <= bounds.left
+        || bounds.bottom <= bounds.top
+    {
+        return BOOL(1);
+    }
+
     let mut process_id = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut process_id));
     if process_id == context.process_id {
