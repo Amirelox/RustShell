@@ -155,6 +155,7 @@ pub unsafe fn toggle(anchor: Anchor) {
         state.last_size = D2D_SIZE_F::default();
         state.rebuild_filtered();
         position(hwnd, anchor);
+        state.anchor = Some(anchor);
     }
 
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -304,6 +305,7 @@ pub struct Launcher {
     hovered: Option<usize>,
     tracking_mouse: bool,
     last_size: D2D_SIZE_F,
+    anchor: Option<Anchor>,
 }
 
 impl Launcher {
@@ -339,6 +341,7 @@ impl Launcher {
             hovered: None,
             tracking_mouse: false,
             last_size: D2D_SIZE_F::default(),
+            anchor: None,
         })
     }
 
@@ -978,6 +981,17 @@ pub unsafe extern "system" fn wndproc(
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 hide(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if let Some(launcher) = state(hwnd) {
+                if let Some(mut anchor) = launcher.anchor {
+                    anchor.dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                    launcher.anchor = Some(anchor);
+                    position(hwnd, anchor);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }

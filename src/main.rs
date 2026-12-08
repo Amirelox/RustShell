@@ -1,8 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod calendar;
 mod gfx;
+mod icons;
 mod launcher;
+mod menu;
 mod taskbar;
+mod tooltip;
+mod trace;
+mod tray;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -45,6 +51,7 @@ unsafe extern "system" fn host_wndproc(
 
 fn main() -> windows::core::Result<()> {
     let config = taskbar::Config::from_args();
+    trace::init();
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -91,6 +98,17 @@ fn main() -> windows::core::Result<()> {
             None,
         )?;
         taskbar::set_host(host);
+
+        if let Ok(tray_host) = tray::ensure_host() {
+            // Keep the tray window out of the way of the shell host.
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                tray_host,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+        if std::env::args().any(|argument| argument == "--tray-demo") {
+            tray::register_demo_icon();
+        }
 
         taskbar::sync_monitors();
         if taskbar::bar_count() == 0 {

@@ -39,6 +39,9 @@ const BUTTON_WIDTH: f32 = 160.0;
 const BUTTON_GAP: f32 = 4.0;
 const ICON_SIZE: f32 = 20.0;
 const CLOCK_AREA: f32 = 84.0;
+const TRAY_SLOT: f32 = 26.0;
+const TRAY_ICON: f32 = 16.0;
+const MAX_TRAY_ICONS: usize = 10;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
@@ -154,6 +157,8 @@ fn config() -> Config {
 enum Hit {
     Start,
     Group(usize),
+    Clock,
+    Tray(usize),
 }
 
 struct GroupWindow {
@@ -236,9 +241,13 @@ pub struct Taskbar {
     last_clock: String,
     groups: Vec<TaskGroup>,
     start_rect: D2D_RECT_F,
+    clock_rect: D2D_RECT_F,
+    tray_rect: D2D_RECT_F,
     foreground: HWND,
+    dpi_hint: f32,
     hovered: Option<Hit>,
     tracking_mouse: bool,
+    tooltip_text: Option<String>,
 }
 
 impl Taskbar {
@@ -271,9 +280,13 @@ impl Taskbar {
             last_clock: String::new(),
             groups: Vec::new(),
             start_rect: D2D_RECT_F::default(),
+            clock_rect: D2D_RECT_F::default(),
+            tray_rect: D2D_RECT_F::default(),
             foreground: HWND::default(),
+            dpi_hint: 0.0,
             hovered: None,
             tracking_mouse: false,
+            tooltip_text: None,
         })
     }
 
@@ -323,7 +336,15 @@ impl Taskbar {
         let Some(_guard) = PositionGuard::enter() else {
             return;
         };
-        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+        // The window may still be on the primary monitor right after creation,
+        // so the bar height must come from the monitor it belongs to, not from
+        // GetDpiForWindow. The hint is refreshed from WM_DPICHANGED and from
+        // the window DPI once it sits on the right monitor.
+        let dpi = if self.dpi_hint >= 96.0 {
+            self.dpi_hint
+        } else {
+            monitor_dpi(self.monitor)
+        };
         let height = (self.config.height_dips * dpi / 96.0).round().max(24.0) as i32;
 
         let mut info = MONITORINFO {
@@ -403,6 +424,29 @@ impl Taskbar {
         if let Some(target) = &self.target {
             target.SetDpi(dpi, dpi);
         }
+        if MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST).0 == self.monitor.0 {
+            self.dpi_hint = GetDpiForWindow(self.hwnd).max(96) as f32;
+        }
+        crate::trace::line(&format!(
+            "position hwnd={:?} mon={:?} dpi={dpi} hint={} height={height} \
+             window_dpi={} monRect=({},{})-({},{}) work=({},{})-({},{}) final=({},{})-({},{})",
+            self.hwnd.0,
+            self.monitor.0,
+            self.dpi_hint,
+            GetDpiForWindow(self.hwnd),
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right,
+            info.rcWork.bottom,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom
+        ));
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
 
@@ -508,7 +552,7 @@ impl Taskbar {
         for (hwnd, title) in pending {
             let key = process_key(hwnd);
             changed = true;
-            let window = GroupWindow::new(hwnd, title, window_icon(hwnd));
+            let window = GroupWindow::new(hwnd, title, crate::icons::for_window(hwnd, &key));
             if let Some(group) = next.iter_mut().find(|group| group.key == key) {
                 group.windows.push(window);
             } else {
@@ -528,8 +572,9 @@ impl Taskbar {
             }
             let index = group.display_index(foreground);
             if group.windows[index].icon.is_none() {
-                group.windows[index].icon = window_icon(group.windows[index].hwnd);
-                changed = true;
+                group.windows[index].icon =
+                    crate::icons::for_window(group.windows[index].hwnd, &group.key);
+                changed |= group.windows[index].icon.is_some();
             }
         }
 
@@ -543,6 +588,11 @@ impl Taskbar {
         }
         if let Some(Hit::Group(index)) = self.hovered {
             if index >= self.groups.len() {
+                self.hovered = None;
+            }
+        }
+        if let Some(Hit::Tray(index)) = self.hovered {
+            if index >= crate::tray::count() {
                 self.hovered = None;
             }
         }
@@ -560,7 +610,22 @@ impl Taskbar {
             bottom,
         };
 
-        let available_right = (size.width - CLOCK_AREA).max(self.start_rect.right);
+        let clock_left = (size.width - CLOCK_AREA).max(self.start_rect.right);
+        self.clock_rect = D2D_RECT_F {
+            left: clock_left,
+            top,
+            right: size.width - 6.0,
+            bottom,
+        };
+        let tray_width = (crate::tray::count().min(MAX_TRAY_ICONS) as f32 * TRAY_SLOT)
+            .min((clock_left - self.start_rect.right - BUTTON_GAP).max(0.0));
+        self.tray_rect = D2D_RECT_F {
+            left: clock_left - tray_width,
+            top,
+            right: clock_left,
+            bottom,
+        };
+        let available_right = (self.tray_rect.left - BUTTON_GAP).max(self.start_rect.right);
         let mut x = self.start_rect.right + BUTTON_GAP;
         for group in &mut self.groups {
             let right = (x + BUTTON_WIDTH).min(available_right);
@@ -659,14 +724,25 @@ impl Taskbar {
             }
         }
 
+        self.draw_tray_highlight(&target);
         self.draw_icons();
 
         if let Some(muted) = &self.muted {
+            if self.hovered == Some(Hit::Clock) || crate::calendar::is_open() {
+                if let Some(brush) = &self.hover {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: self.clock_rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, brush);
+                }
+            }
             let clock: Vec<u16> = self.last_clock.encode_utf16().collect();
             let layout = D2D_RECT_F {
-                left: (size.width - CLOCK_AREA).max(0.0),
+                left: self.clock_rect.left,
                 top: 0.0,
-                right: (size.width - 16.0).max(0.0),
+                right: (self.clock_rect.right - 8.0).max(self.clock_rect.left),
                 bottom: size.height,
             };
             target.DrawText(
@@ -812,7 +888,57 @@ impl Taskbar {
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
 
+        let count = crate::tray::count().min(MAX_TRAY_ICONS);
+        for index in 0..count {
+            let Some(icon) = crate::tray::icon_at(index) else {
+                continue;
+            };
+            let pixels = (TRAY_ICON * scale).round().max(1.0) as i32;
+            let slot_left = self.tray_rect.left + index as f32 * TRAY_SLOT;
+            let x = ((slot_left + (TRAY_SLOT - TRAY_ICON) * 0.5) * scale).round() as i32;
+            let center_y = (self.tray_rect.top + self.tray_rect.bottom) * 0.5;
+            let y = ((center_y - TRAY_ICON * 0.5) * scale).round() as i32;
+            let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
+        }
+
         let _ = gdi.ReleaseDC(None);
+    }
+
+    fn draw_tray_highlight(&self, target: &ID2D1HwndRenderTarget) {
+        let Some(Hit::Tray(index)) = self.hovered else {
+            return;
+        };
+        let Some(hover) = &self.hover else {
+            return;
+        };
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: self.tray_rect.left + index as f32 * TRAY_SLOT,
+                top: self.tray_rect.top + 4.0,
+                right: self.tray_rect.left + (index + 1) as f32 * TRAY_SLOT,
+                bottom: self.tray_rect.bottom - 4.0,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        unsafe { target.FillRoundedRectangle(&rounded, hover) };
+    }
+
+    fn update_tooltip(&mut self, hit: Option<Hit>) {
+        let text = match hit {
+            Some(Hit::Tray(index)) => crate::tray::tip_at(index),
+            _ => None,
+        };
+        if text == self.tooltip_text {
+            return;
+        }
+        self.tooltip_text = text.clone();
+        unsafe {
+            match text {
+                Some(label) if !label.is_empty() => crate::tooltip::show_timed(&label),
+                _ => crate::tooltip::hide(),
+            }
+        }
     }
 
     fn mouse_dips(&self, lparam: LPARAM) -> (f32, f32) {
@@ -832,7 +958,111 @@ impl Taskbar {
                 return Some(Hit::Group(index));
             }
         }
+        if self.clock_rect.right > self.clock_rect.left && contains(self.clock_rect, x, y) {
+            return Some(Hit::Clock);
+        }
+        if self.tray_rect.right > self.tray_rect.left && contains(self.tray_rect, x, y) {
+            let index = ((x - self.tray_rect.left) / TRAY_SLOT) as usize;
+            if index < crate::tray::count().min(MAX_TRAY_ICONS) {
+                return Some(Hit::Tray(index));
+            }
+        }
         None
+    }
+
+    fn screen_rect(&self, rect: D2D_RECT_F) -> RECT {
+        let mut window = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut window) };
+        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 } / 96.0;
+        RECT {
+            left: window.left + (rect.left * scale).round() as i32,
+            top: window.top + (rect.top * scale).round() as i32,
+            right: window.left + (rect.right * scale).round() as i32,
+            bottom: window.top + (rect.bottom * scale).round() as i32,
+        }
+    }
+
+    fn show_group_menu(&mut self, index: usize) {
+        let Some(group) = self.groups.get(index) else {
+            return;
+        };
+        let anchor = self.screen_rect(group.rect);
+        let dpi = unsafe {
+            crate::gfx::dpi_at(POINT {
+                x: anchor.left,
+                y: anchor.top,
+            })
+        }
+        .max(96.0) as u32;
+
+        let mut items = Vec::new();
+        let mut actions = Vec::new();
+        let foreground = self.foreground;
+        for window in group.windows.iter().take(12) {
+            let mut label = truncate(&window.title, 46);
+            if window.hwnd == foreground {
+                label.push_str("  \u{2022}");
+            }
+            items.push(crate::menu::Item::new(label));
+            actions.push(GroupAction::Activate(window.hwnd));
+        }
+        if group.windows.len() > 12 {
+            items.push(crate::menu::Item::disabled(format!(
+                "…i {} więcej",
+                group.windows.len() - 12
+            )));
+            actions.push(GroupAction::None);
+        }
+
+        items.push(crate::menu::Item::new("Minimalizuj wszystko").with_separator());
+        actions.push(GroupAction::MinimizeAll);
+        items.push(crate::menu::Item::new("Przywróć wszystko"));
+        actions.push(GroupAction::RestoreAll);
+        let close_label = if group.windows.len() > 1 {
+            format!("Zamknij wszystkie ({})", group.windows.len())
+        } else {
+            "Zamknij okno".to_string()
+        };
+        items.push(crate::menu::Item::new(close_label).with_separator());
+        actions.push(GroupAction::CloseAll);
+
+        let targets: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
+        let callback = Box::new(move |chosen: usize| {
+            if let Some(action) = actions.get(chosen) {
+                unsafe { run_group_action(*action, &targets) };
+            }
+        });
+        unsafe {
+            crate::menu::show(anchor, dpi, items, callback);
+        }
+    }
+
+    fn show_shell_menu(&mut self) {
+        let mut bar = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut bar) };
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let anchor = RECT {
+            left: cursor.x.max(bar.left),
+            top: bar.top,
+            right: cursor.x.max(bar.left),
+            bottom: bar.bottom,
+        };
+        let dpi = unsafe { crate::gfx::dpi_at(cursor).max(96.0) as u32 };
+        let items = vec![
+            crate::menu::Item::new("Odśwież przyciski"),
+            crate::menu::Item::new("Zakończ RustShell").with_separator(),
+        ];
+        let callback = Box::new(|chosen: usize| unsafe {
+            match chosen {
+                0 => refresh_bars(),
+                1 => close_all_bars(),
+                _ => {}
+            }
+        });
+        unsafe {
+            crate::menu::show(anchor, dpi, items, callback);
+        }
     }
 
     unsafe fn activate_group(&mut self, index: usize) {
@@ -882,6 +1112,8 @@ impl Taskbar {
 impl Drop for Taskbar {
     fn drop(&mut self) {
         unsafe {
+            crate::menu::close();
+            crate::tooltip::hide();
             let last = BARS.with(|bars| {
                 let mut bars = bars.borrow_mut();
                 bars.retain(|(hwnd, _)| *hwnd != self.hwnd.0 as isize);
@@ -972,8 +1204,7 @@ unsafe fn remove_hooks() {
     }
 }
 
-pub unsafe fn enumerate_monitors() -> Vec<HMONITOR> {
-    let mut monitors: Vec<HMONITOR> = Vec::new();
+pub unsafe fn enumerate_monitors() -> Vec<HMONITOR> {    let mut monitors: Vec<HMONITOR> = Vec::new();
     let result = EnumDisplayMonitors(
         None,
         None,
@@ -989,8 +1220,11 @@ pub unsafe fn enumerate_monitors() -> Vec<HMONITOR> {
     monitors
 }
 
-unsafe extern "system" fn collect_monitor(
-    monitor: HMONITOR,
+unsafe fn monitor_dpi(monitor: HMONITOR) -> f32 {
+    crate::gfx::monitor_dpi(monitor)
+}
+
+unsafe extern "system" fn collect_monitor(    monitor: HMONITOR,
     _hdc: HDC,
     _rect: *mut RECT,
     lparam: LPARAM,
@@ -1169,33 +1403,6 @@ unsafe fn process_key(hwnd: HWND) -> String {
     format!("pid:{process_id}")
 }
 
-unsafe fn window_icon(hwnd: HWND) -> Option<HICON> {
-    for icon_type in [ICON_BIG, ICON_SMALL] {
-        let mut result: usize = 0;
-        let _ = SendMessageTimeoutW(
-            hwnd,
-            WM_GETICON,
-            WPARAM(icon_type as usize),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            50,
-            Some(&mut result),
-        );
-        if result != 0 {
-            return Some(HICON(result as *mut _));
-        }
-    }
-
-    for index in [GCLP_HICON, GCLP_HICONSM] {
-        let handle = GetClassLongPtrW(hwnd, index);
-        if handle != 0 {
-            return Some(HICON(handle as *mut _));
-        }
-    }
-
-    LoadIconW(None, IDI_APPLICATION).ok()
-}
-
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -1236,6 +1443,70 @@ unsafe extern "system" fn win_event_proc(
                 LPARAM(0),
             );
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GroupAction {
+    None,
+    Activate(HWND),
+    MinimizeAll,
+    RestoreAll,
+    CloseAll,
+}
+
+unsafe fn run_group_action(action: GroupAction, targets: &[HWND]) {
+    match action {
+        GroupAction::None => {}
+        GroupAction::Activate(hwnd) => activate_window(hwnd),
+        GroupAction::MinimizeAll => {
+            for target in targets {
+                let _ = ShowWindow(*target, SW_MINIMIZE);
+            }
+        }
+        GroupAction::RestoreAll => {
+            for target in targets {
+                if IsIconic(*target).as_bool() {
+                    let _ = ShowWindow(*target, SW_RESTORE);
+                }
+            }
+        }
+        GroupAction::CloseAll => {
+            for target in targets {
+                let _ = PostMessageW(Some(*target), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(limit.saturating_sub(1)).collect();
+    shortened.push('\u{2026}');
+    shortened
+}
+
+/// Re-enumerates windows on every bar.
+pub unsafe fn refresh_bars() {    let targets: Vec<isize> =
+        BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
+    for target in targets {
+        let _ = PostMessageW(
+            Some(HWND(target as *mut _)),
+            WM_APP_REFRESH,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Repaints every bar without re-enumerating windows.
+pub unsafe fn repaint_bars() {
+    let targets: Vec<isize> =
+        BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
+    for target in targets {
+        let _ = InvalidateRect(Some(HWND(target as *mut _)), None, false);
     }
 }
 
@@ -1389,6 +1660,7 @@ pub unsafe extern "system" fn wndproc(
                 if hit != taskbar.hovered {
                     taskbar.hovered = hit;
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    taskbar.update_tooltip(hit);
                 }
                 if !taskbar.tracking_mouse {
                     let mut track = TRACKMOUSEEVENT {
@@ -1410,12 +1682,18 @@ pub unsafe extern "system" fn wndproc(
                 if taskbar.hovered.take().is_some() {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                taskbar.tooltip_text = None;
+                crate::tooltip::hide();
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
+                crate::trace::line(&format!(
+                    "click {x},{y} -> {:?}",
+                    taskbar.hit_test(x, y)
+                ));
                 match taskbar.hit_test(x, y) {
                     Some(Hit::Start) => {
                         let mut bar = RECT::default();
@@ -1428,6 +1706,17 @@ pub unsafe extern "system" fn wndproc(
                         }
                     }
                     Some(Hit::Group(index)) => taskbar.activate_group(index),
+                    Some(Hit::Tray(index)) => crate::tray::activate(index, false),
+                    Some(Hit::Clock) => {
+                        let mut bar = RECT::default();
+                        if GetWindowRect(hwnd, &mut bar).is_ok() {
+                            crate::calendar::toggle(crate::launcher::Anchor {
+                                bar,
+                                edge: taskbar.config.edge,
+                                dpi: GetDpiForWindow(hwnd),
+                            });
+                        }
+                    }
                     None => {}
                 }
             }
@@ -1439,6 +1728,7 @@ pub unsafe extern "system" fn wndproc(
         }
         WM_DPICHANGED => {
             if let Some(taskbar) = state(hwnd) {
+                taskbar.dpi_hint = ((wparam.0 >> 16) & 0xFFFF).max(96) as f32;
                 taskbar.position();
             }
             LRESULT(0)
@@ -1458,7 +1748,19 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_CLOSE | WM_RBUTTONUP => {
+        WM_RBUTTONUP => {
+            if let Some(taskbar) = state(hwnd) {
+                let (x, y) = taskbar.mouse_dips(lparam);
+                match taskbar.hit_test(x, y) {
+                    Some(Hit::Group(index)) => taskbar.show_group_menu(index),
+                    Some(Hit::Tray(index)) => crate::tray::activate(index, true),
+                    Some(Hit::Start) | Some(Hit::Clock) => taskbar.show_shell_menu(),
+                    None => taskbar.show_shell_menu(),
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
             close_all_bars();
             LRESULT(0)
         }
