@@ -1,22 +1,47 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gfx;
 mod launcher;
 mod taskbar;
 
-use windows::Win32::Graphics::Gdi::UpdateWindow;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW, MSG,
-    RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WNDCLASSW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
+    HWND_MESSAGE, IDC_ARROW, LoadCursorW, MSG, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
+    WNDCLASSW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 pub(crate) const CLASS_NAME: PCWSTR = w!("RustShellTaskbar");
 pub(crate) const WINDOW_TITLE: PCWSTR = w!("RustShell Taskbar");
+const HOST_CLASS: PCWSTR = w!("RustShellHost");
+const HOST_TITLE: PCWSTR = w!("RustShell Host");
+
+unsafe extern "system" fn host_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == taskbar::WM_APP_SYNC_MONITORS {
+        unsafe {
+            taskbar::sync_monitors();
+        }
+        return LRESULT(0);
+    }
+    if message == launcher::WM_APP_PRELOAD {
+        unsafe {
+            launcher::preload();
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
 
 fn main() -> windows::core::Result<()> {
     let config = taskbar::Config::from_args();
@@ -42,16 +67,41 @@ fn main() -> windows::core::Result<()> {
 
         taskbar::set_config(config);
 
-        let monitors = taskbar::enumerate_monitors();
-        if monitors.is_empty() {
+        let host_class = WNDCLASSW {
+            lpfnWndProc: Some(host_wndproc),
+            hInstance: hinstance,
+            lpszClassName: HOST_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&host_class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        for monitor in monitors {
-            let hwnd = taskbar::create_window(monitor)?;
-            taskbar::initialize(hwnd)?;
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = UpdateWindow(hwnd);
+        let host = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            HOST_CLASS,
+            HOST_TITLE,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance),
+            None,
+        )?;
+        taskbar::set_host(host);
+
+        taskbar::sync_monitors();
+        if taskbar::bar_count() == 0 {
+            return Err(windows::core::Error::from_thread());
         }
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(host),
+            launcher::WM_APP_PRELOAD,
+            WPARAM(0),
+            LPARAM(0),
+        );
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {

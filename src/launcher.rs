@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -16,10 +16,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromRect, PAINTSTRUCT,
+    BeginPaint, CreateBitmap, DeleteObject, EndPaint, GetMonitorInfoW, HBITMAP, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PAINTSTRUCT,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,10 +28,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    ABE_TOP, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, ShellExecuteW,
+    ABE_TOP, BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("RustShellLauncher");
 const WINDOW_TITLE: PCWSTR = w!("RustShell Launcher");
@@ -114,6 +117,17 @@ pub struct Anchor {
 
 pub fn is_open() -> bool {
     VISIBLE.load(Ordering::Relaxed)
+}
+
+pub const WM_APP_PRELOAD: u32 = WM_APP + 10;
+
+pub unsafe fn preload() {
+    let Ok(hwnd) = ensure_window() else {
+        return;
+    };
+    if let Some(launcher) = state(hwnd) {
+        launcher.reload_if_stale();
+    }
 }
 
 pub unsafe fn toggle(anchor: Anchor) {
@@ -294,8 +308,7 @@ pub struct Launcher {
 
 impl Launcher {
     unsafe fn new(hwnd: HWND) -> windows::core::Result<Self> {
-        let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let (d2d, dwrite) = crate::gfx::factories()?;
         let search_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let item_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let hint_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -703,10 +716,52 @@ unsafe fn icon_for(path: &[u16]) -> Option<HICON> {
         SHGFI_ICON | SHGFI_LARGEICON,
     );
     if result != 0 && !info.hIcon.0.is_null() {
-        Some(info.hIcon)
-    } else {
-        None
+        return Some(info.hIcon);
     }
+
+    const SHELL_PREFIX: [u16; 6] = [
+        b's' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b':' as u16,
+    ];
+    if path.len() >= SHELL_PREFIX.len() && path[..SHELL_PREFIX.len()] == SHELL_PREFIX {
+        let item: windows::core::Result<IShellItem> =
+            SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None);
+        if let Ok(item) = item {
+            if let Ok(factory) = item.cast::<IShellItemImageFactory>() {
+                if let Ok(bitmap) = factory.GetImage(SIZE { cx: 32, cy: 32 }, SIIGBF_ICONONLY) {
+                    if let Some(icon) = icon_from_bitmap(bitmap) {
+                        return Some(icon);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+unsafe fn icon_from_bitmap(bitmap: HBITMAP) -> Option<HICON> {
+    let mask = CreateBitmap(32, 32, 1, 1, None);
+    if mask.is_invalid() {
+        let _ = DeleteObject(bitmap.into());
+        return None;
+    }
+
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: bitmap,
+    };
+    let icon = CreateIconIndirect(&info).ok();
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteObject(mask.into());
+    icon
 }
 
 fn load_apps() -> Vec<AppEntry> {
@@ -715,9 +770,82 @@ fn load_apps() -> Vec<AppEntry> {
     for root in start_menu_roots() {
         walk(&root, 0, &mut entries, &mut seen);
     }
+    unsafe {
+        load_uwp(&mut entries, &mut seen);
+    }
     entries.sort_by_key(|entry| entry.name.to_lowercase());
-    entries.truncate(600);
+    entries.truncate(700);
     entries
+}
+
+unsafe fn load_uwp(entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+    let folder: windows::core::Result<IShellItem> =
+        SHCreateItemFromParsingName(w!("shell:AppsFolder"), None);
+    let Ok(folder) = folder else {
+        return;
+    };
+
+    let enumerator: windows::core::Result<IEnumShellItems> =
+        folder.BindToHandler(None, &BHID_EnumItems);
+    let Ok(enumerator) = enumerator else {
+        return;
+    };
+
+    let mut added = 0;
+    loop {
+        let mut items: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        if enumerator.Next(&mut items, Some(&mut fetched)).is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = items[0].take() else {
+            break;
+        };
+
+        let Ok(name_pointer) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+            continue;
+        };
+        let name = take_pwstr(name_pointer);
+        if name.is_empty() {
+            continue;
+        }
+
+        let Ok(id_pointer) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) else {
+            continue;
+        };
+        let id = take_pwstr(id_pointer);
+        if id.is_empty() || !seen.insert(name.to_lowercase()) {
+            continue;
+        }
+
+        entries.push(AppEntry {
+            name: name.clone(),
+            name_wide: name.encode_utf16().collect(),
+            path: format!("shell:AppsFolder\\{id}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect(),
+            icon: None,
+            icon_tried: false,
+        });
+        added += 1;
+        if added > 500 {
+            break;
+        }
+    }
+}
+
+unsafe fn take_pwstr(pointer: PWSTR) -> String {
+    if pointer.0.is_null() {
+        return String::new();
+    }
+    let mut length = 0;
+    while *pointer.0.add(length) != 0 {
+        length += 1;
+    }
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer.0, length));
+    CoTaskMemFree(Some(pointer.0 as *const c_void));
+    text
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {
@@ -998,3 +1126,77 @@ pub unsafe extern "system" fn wndproc(
 }
 
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uwp_icon_converts_to_hicon() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+
+            let folder: windows::core::Result<IShellItem> =
+                SHCreateItemFromParsingName(w!("shell:AppsFolder"), None);
+            let folder = folder.expect("shell:AppsFolder");
+            let enumerator: windows::core::Result<IEnumShellItems> =
+                folder.BindToHandler(None, &BHID_EnumItems);
+            let enumerator = enumerator.expect("AppsFolder enumerator");
+
+            let mut target: Option<String> = None;
+            loop {
+                let mut items: [Option<IShellItem>; 1] = [None];
+                let mut fetched = 0u32;
+                if enumerator.Next(&mut items, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                let Some(item) = items[0].take() else {
+                    break;
+                };
+                let Ok(name_pointer) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+                    continue;
+                };
+                let name = take_pwstr(name_pointer);
+                if name.eq_ignore_ascii_case("Kalkulator")
+                    || name.eq_ignore_ascii_case("Calculator")
+                {
+                    let Ok(id_pointer) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) else {
+                        continue;
+                    };
+                    target = Some(take_pwstr(id_pointer));
+                    break;
+                }
+            }
+
+            let Some(id) = target else {
+                eprintln!("Kalkulator niedostepny - pomijam test");
+                return;
+            };
+
+            let wide: Vec<u16> = format!("shell:AppsFolder\\{id}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).expect("item");
+            let factory = item
+                .cast::<IShellItemImageFactory>()
+                .expect("image factory");
+            let bitmap = factory
+                .GetImage(SIZE { cx: 32, cy: 32 }, SIIGBF_ICONONLY)
+                .expect("bitmap");
+            assert!(!bitmap.is_invalid(), "pusty bitmap");
+            let icon = icon_from_bitmap(bitmap).expect("HICON");
+            let _ = DestroyIcon(icon);
+
+            let icon = icon_for(&wide);
+            assert!(icon.is_some(), "icon_for nie zwrocil ikony dla {id}");
+            if let Some(icon) = icon {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}

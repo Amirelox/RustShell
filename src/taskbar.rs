@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, PAINTSTRUCT,
+    MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -40,6 +40,7 @@ const BUTTON_GAP: f32 = 4.0;
 const ICON_SIZE: f32 = 20.0;
 const CLOCK_AREA: f32 = 84.0;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
+pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 
 const BG: D2D1_COLOR_F = D2D1_COLOR_F {
@@ -90,9 +91,10 @@ const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("en-US");
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
-    static BARS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static BARS: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
     static HOOKS: Cell<[isize; 3]> = const { Cell::new([0; 3]) };
     static PENDING_MONITOR: Cell<isize> = const { Cell::new(0) };
     static CONFIG: Cell<Config> = const { Cell::new(Config {
@@ -241,8 +243,7 @@ pub struct Taskbar {
 
 impl Taskbar {
     unsafe fn new(hwnd: HWND, config: Config, monitor: HMONITOR) -> windows::core::Result<Self> {
-        let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let (d2d, dwrite) = crate::gfx::factories()?;
         let clock_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let count_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
@@ -283,7 +284,7 @@ impl Taskbar {
             if bars.is_empty() {
                 install_hooks();
             }
-            bars.push(self.hwnd.0 as isize);
+            bars.push((self.hwnd.0 as isize, self.monitor.0 as isize));
         });
         self.register_appbar();
         self.position();
@@ -883,7 +884,7 @@ impl Drop for Taskbar {
         unsafe {
             let last = BARS.with(|bars| {
                 let mut bars = bars.borrow_mut();
-                bars.retain(|hwnd| *hwnd != self.hwnd.0 as isize);
+                bars.retain(|(hwnd, _)| *hwnd != self.hwnd.0 as isize);
                 bars.is_empty()
             });
             if last {
@@ -924,7 +925,7 @@ fn contains(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 unsafe fn close_all_bars() {
-    let bars: Vec<isize> = BARS.with(|bars| bars.borrow().clone());
+    let bars: Vec<isize> = BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
     for target in bars {
         let _ = DestroyWindow(HWND(target as *mut _));
     }
@@ -997,6 +998,50 @@ unsafe extern "system" fn collect_monitor(
     let monitors = &mut *(lparam.0 as *mut Vec<HMONITOR>);
     monitors.push(monitor);
     BOOL(1)
+}
+
+pub fn set_host(hwnd: HWND) {
+    HOST_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+pub fn bar_count() -> usize {
+    BARS.with(|bars| bars.borrow().len())
+}
+
+pub unsafe fn sync_monitors() {
+    let monitors = enumerate_monitors();
+    let existing: Vec<(isize, isize)> = BARS.with(|bars| bars.borrow().clone());
+
+    for (hwnd, monitor) in &existing {
+        if !monitors
+            .iter()
+            .any(|candidate| candidate.0 as isize == *monitor)
+        {
+            let _ = DestroyWindow(HWND(*hwnd as *mut _));
+        }
+    }
+
+    for monitor in &monitors {
+        let exists = BARS.with(|bars| {
+            bars.borrow()
+                .iter()
+                .any(|(_, current)| *current == monitor.0 as isize)
+        });
+        if !exists {
+            if let Ok(hwnd) = create_window(*monitor) {
+                let _ = initialize(hwnd);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+
+    let bars: Vec<isize> = BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
+    for hwnd in bars {
+        if let Some(taskbar) = state(HWND(hwnd as *mut _)) {
+            taskbar.position();
+        }
+    }
 }
 
 pub unsafe fn create_window(monitor: HMONITOR) -> windows::core::Result<HWND> {
@@ -1176,7 +1221,8 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    let targets: Vec<isize> = BARS.with(|bars| bars.borrow().clone());
+    let targets: Vec<isize> =
+        BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
     if targets.is_empty() || targets.contains(&(hwnd.0 as isize)) {
         return;
     }
@@ -1391,8 +1437,22 @@ pub unsafe extern "system" fn wndproc(
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
-        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+        WM_DPICHANGED => {
             if let Some(taskbar) = state(hwnd) {
+                taskbar.position();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            let host = HOST_HWND.load(Ordering::Relaxed);
+            if host != 0 {
+                let _ = PostMessageW(
+                    Some(HWND(host as *mut _)),
+                    WM_APP_SYNC_MONITORS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            } else if let Some(taskbar) = state(hwnd) {
                 taskbar.position();
             }
             LRESULT(0)
@@ -1408,7 +1468,10 @@ pub unsafe extern "system" fn wndproc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(pointer));
             }
-            PostQuitMessage(0);
+            let remaining = BARS.with(|bars| !bars.borrow().is_empty());
+            if !remaining {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => {
