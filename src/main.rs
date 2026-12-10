@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod calendar;
 mod gfx;
 mod icons;
 mod launcher;
 mod menu;
+mod notify;
+mod osd;
+mod pins;
 mod taskbar;
 mod tooltip;
 mod trace;
@@ -98,6 +102,7 @@ fn main() -> windows::core::Result<()> {
             None,
         )?;
         taskbar::set_host(host);
+        let _ = osd::install_hotkeys();
 
         if let Ok(tray_host) = tray::ensure_host() {
             // Keep the tray window out of the way of the shell host.
@@ -106,8 +111,19 @@ fn main() -> windows::core::Result<()> {
                 windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
             );
         }
-        if std::env::args().any(|argument| argument == "--tray-demo") {
-            tray::register_demo_icon();
+        let arguments: Vec<String> = std::env::args().collect();
+        if let Some(value) = arguments
+            .iter()
+            .find(|argument| argument.starts_with("--tray-demo"))
+        {
+            let count = value
+                .split_once('=')
+                .and_then(|(_, value)| value.parse::<usize>().ok())
+                .unwrap_or(1);
+            tray::register_demo_icons(count);
+        }
+        if arguments.iter().any(|argument| argument == "--notify-demo") {
+            tray::send_demo_balloon();
         }
 
         taskbar::sync_monitors();

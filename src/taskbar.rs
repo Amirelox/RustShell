@@ -41,7 +41,9 @@ const ICON_SIZE: f32 = 20.0;
 const CLOCK_AREA: f32 = 84.0;
 const TRAY_SLOT: f32 = 26.0;
 const TRAY_ICON: f32 = 16.0;
-const MAX_TRAY_ICONS: usize = 10;
+const MAX_TRAY_VISIBLE: usize = 6;
+const TRAY_OVERFLOW_SLOT: f32 = 22.0;
+const NOTIFY_SLOT: f32 = 28.0;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
@@ -91,7 +93,9 @@ const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
 
 const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
+const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
 const LOCALE: PCWSTR = w!("en-US");
+const GLYPH_BELL: &str = "\u{E7ED}";
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -159,6 +163,8 @@ enum Hit {
     Group(usize),
     Clock,
     Tray(usize),
+    TrayOverflow,
+    Notifications,
 }
 
 struct GroupWindow {
@@ -235,6 +241,7 @@ pub struct Taskbar {
     clock_format: IDWriteTextFormat,
     task_format: IDWriteTextFormat,
     count_format: IDWriteTextFormat,
+    glyph_format: IDWriteTextFormat,
     callback_message: u32,
     appbar_registered: bool,
     timer: usize,
@@ -243,6 +250,9 @@ pub struct Taskbar {
     start_rect: D2D_RECT_F,
     clock_rect: D2D_RECT_F,
     tray_rect: D2D_RECT_F,
+    overflow_rect: D2D_RECT_F,
+    notify_rect: D2D_RECT_F,
+    visible_tray: usize,
     foreground: HWND,
     dpi_hint: f32,
     hovered: Option<Hit>,
@@ -256,6 +266,7 @@ impl Taskbar {
         let clock_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let count_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        let glyph_format = glyph_text_format(&dwrite, 13.0)?;
 
         Ok(Self {
             hwnd,
@@ -274,6 +285,7 @@ impl Taskbar {
             clock_format,
             task_format,
             count_format,
+            glyph_format,
             callback_message: RegisterWindowMessageW(w!("RustShellTaskbarAppBar")),
             appbar_registered: false,
             timer: 0,
@@ -282,6 +294,9 @@ impl Taskbar {
             start_rect: D2D_RECT_F::default(),
             clock_rect: D2D_RECT_F::default(),
             tray_rect: D2D_RECT_F::default(),
+            overflow_rect: D2D_RECT_F::default(),
+            notify_rect: D2D_RECT_F::default(),
+            visible_tray: 0,
             foreground: HWND::default(),
             dpi_hint: 0.0,
             hovered: None,
@@ -596,6 +611,9 @@ impl Taskbar {
                 self.hovered = None;
             }
         }
+        if self.hovered == Some(Hit::TrayOverflow) && crate::tray::count() <= MAX_TRAY_VISIBLE {
+            self.hovered = None;
+        }
 
         changed
     }
@@ -617,15 +635,42 @@ impl Taskbar {
             right: size.width - 6.0,
             bottom,
         };
-        let tray_width = (crate::tray::count().min(MAX_TRAY_ICONS) as f32 * TRAY_SLOT)
-            .min((clock_left - self.start_rect.right - BUTTON_GAP).max(0.0));
+        let total = crate::tray::count();
+        self.visible_tray = total.min(MAX_TRAY_VISIBLE);
+        let overflow = total > MAX_TRAY_VISIBLE;
+        let mut tray_width = self.visible_tray as f32 * TRAY_SLOT;
+        if overflow {
+            tray_width += TRAY_OVERFLOW_SLOT;
+        }
+        tray_width = tray_width.min((clock_left - self.start_rect.right - BUTTON_GAP).max(0.0));
         self.tray_rect = D2D_RECT_F {
             left: clock_left - tray_width,
             top,
             right: clock_left,
             bottom,
         };
-        let available_right = (self.tray_rect.left - BUTTON_GAP).max(self.start_rect.right);
+        self.overflow_rect = if overflow {
+            D2D_RECT_F {
+                left: self.tray_rect.left,
+                top,
+                right: self.tray_rect.left + TRAY_OVERFLOW_SLOT,
+                bottom,
+            }
+        } else {
+            D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            }
+        };
+        self.notify_rect = D2D_RECT_F {
+            left: (self.tray_rect.left - NOTIFY_SLOT).max(self.start_rect.right),
+            top,
+            right: self.tray_rect.left,
+            bottom,
+        };
+        let available_right = (self.notify_rect.left - BUTTON_GAP).max(self.start_rect.right);
         let mut x = self.start_rect.right + BUTTON_GAP;
         for group in &mut self.groups {
             let right = (x + BUTTON_WIDTH).min(available_right);
@@ -725,6 +770,7 @@ impl Taskbar {
         }
 
         self.draw_tray_highlight(&target);
+        self.draw_notify_button(&target);
         self.draw_icons();
 
         if let Some(muted) = &self.muted {
@@ -888,13 +934,14 @@ impl Taskbar {
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
 
-        let count = crate::tray::count().min(MAX_TRAY_ICONS);
+        let count = self.visible_tray.min(crate::tray::count());
+        let icons_left = self.tray_icon_left();
         for index in 0..count {
             let Some(icon) = crate::tray::icon_at(index) else {
                 continue;
             };
             let pixels = (TRAY_ICON * scale).round().max(1.0) as i32;
-            let slot_left = self.tray_rect.left + index as f32 * TRAY_SLOT;
+            let slot_left = icons_left + index as f32 * TRAY_SLOT;
             let x = ((slot_left + (TRAY_SLOT - TRAY_ICON) * 0.5) * scale).round() as i32;
             let center_y = (self.tray_rect.top + self.tray_rect.bottom) * 0.5;
             let y = ((center_y - TRAY_ICON * 0.5) * scale).round() as i32;
@@ -904,18 +951,120 @@ impl Taskbar {
         let _ = gdi.ReleaseDC(None);
     }
 
+    fn draw_notify_button(&self, target: &ID2D1HwndRenderTarget) {
+        if self.notify_rect.right <= self.notify_rect.left {
+            return;
+        }
+        let hovered = self.hovered == Some(Hit::Notifications);
+        let open = crate::notify::is_open();
+        unsafe {
+            if hovered || open {
+                if let Some(hover) = &self.hover {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: self.notify_rect.left + 2.0,
+                            top: self.notify_rect.top + 4.0,
+                            right: self.notify_rect.right - 2.0,
+                            bottom: self.notify_rect.bottom - 4.0,
+                        },
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, hover);
+                }
+            }
+
+            let glyph: Vec<u16> = GLYPH_BELL.encode_utf16().collect();
+            let brush = if hovered || open {
+                self.text.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            if let Some(brush) = brush {
+                target.DrawText(
+                    &glyph,
+                    &self.glyph_format,
+                    &D2D_RECT_F {
+                        left: self.notify_rect.left,
+                        top: self.notify_rect.top + 4.0,
+                        right: self.notify_rect.right,
+                        bottom: self.notify_rect.bottom - 4.0,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            if crate::notify::unread() > 0 {
+                if let Some(accent) = &self.accent {
+                    let dot = D2D_RECT_F {
+                        left: self.notify_rect.right - 12.0,
+                        top: self.notify_rect.top + 9.0,
+                        right: self.notify_rect.right - 5.0,
+                        bottom: self.notify_rect.top + 16.0,
+                    };
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: dot,
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    };
+                    target.FillRoundedRectangle(&rounded, accent);
+                }
+            }
+        }
+    }
+
     fn draw_tray_highlight(&self, target: &ID2D1HwndRenderTarget) {
+        if self.overflow_rect.right > self.overflow_rect.left {
+            if let Some(muted) = &self.muted {
+                let glyph: Vec<u16> = "\u{22EF}".encode_utf16().collect();
+                let highlighted = self.hovered == Some(Hit::TrayOverflow);
+                if highlighted {
+                    if let Some(hover) = &self.hover {
+                        let rounded = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: self.overflow_rect.left + 2.0,
+                                top: self.overflow_rect.top + 4.0,
+                                right: self.overflow_rect.right - 2.0,
+                                bottom: self.overflow_rect.bottom - 4.0,
+                            },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        };
+                        unsafe { target.FillRoundedRectangle(&rounded, hover) };
+                    }
+                }
+                let brush = if highlighted {
+                    self.text.as_ref().unwrap_or(muted)
+                } else {
+                    muted
+                };
+                unsafe {
+                    target.DrawText(
+                        &glyph,
+                        &self.count_format,
+                        &self.overflow_rect,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
         let Some(Hit::Tray(index)) = self.hovered else {
             return;
         };
         let Some(hover) = &self.hover else {
             return;
         };
+        let icons_left = self.tray_icon_left();
         let rounded = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: self.tray_rect.left + index as f32 * TRAY_SLOT,
+                left: icons_left + index as f32 * TRAY_SLOT,
                 top: self.tray_rect.top + 4.0,
-                right: self.tray_rect.left + (index + 1) as f32 * TRAY_SLOT,
+                right: icons_left + (index + 1) as f32 * TRAY_SLOT,
                 bottom: self.tray_rect.bottom - 4.0,
             },
             radiusX: 5.0,
@@ -961,13 +1110,29 @@ impl Taskbar {
         if self.clock_rect.right > self.clock_rect.left && contains(self.clock_rect, x, y) {
             return Some(Hit::Clock);
         }
+        if self.overflow_rect.right > self.overflow_rect.left
+            && contains(self.overflow_rect, x, y)
+        {
+            return Some(Hit::TrayOverflow);
+        }
+        if self.notify_rect.right > self.notify_rect.left && contains(self.notify_rect, x, y) {
+            return Some(Hit::Notifications);
+        }
         if self.tray_rect.right > self.tray_rect.left && contains(self.tray_rect, x, y) {
-            let index = ((x - self.tray_rect.left) / TRAY_SLOT) as usize;
-            if index < crate::tray::count().min(MAX_TRAY_ICONS) {
+            let index = ((x - self.tray_icon_left()) / TRAY_SLOT) as usize;
+            if index < self.visible_tray {
                 return Some(Hit::Tray(index));
             }
         }
         None
+    }
+
+    fn tray_icon_left(&self) -> f32 {
+        if self.overflow_rect.right > self.overflow_rect.left {
+            self.tray_rect.left + TRAY_OVERFLOW_SLOT
+        } else {
+            self.tray_rect.left
+        }
     }
 
     fn screen_rect(&self, rect: D2D_RECT_F) -> RECT {
@@ -979,6 +1144,39 @@ impl Taskbar {
             top: window.top + (rect.top * scale).round() as i32,
             right: window.left + (rect.right * scale).round() as i32,
             bottom: window.top + (rect.bottom * scale).round() as i32,
+        }
+    }
+
+    fn show_tray_menu(&mut self) {
+        let count = crate::tray::count();
+        if count == 0 {
+            return;
+        }
+
+        let mut items = Vec::new();
+        for index in 0..count {
+            let label = crate::tray::tip_at(index)
+                .filter(|tip| !tip.is_empty())
+                .unwrap_or_else(|| format!("Ikona {}", index + 1));
+            match crate::tray::icon_at(index) {
+                Some(icon) => items.push(crate::menu::Item::with_icon(label, icon)),
+                None => items.push(crate::menu::Item::new(label)),
+            }
+        }
+
+        let anchor = self.screen_rect(self.overflow_rect);
+        let dpi = unsafe {
+            crate::gfx::dpi_at(POINT {
+                x: anchor.left,
+                y: anchor.top,
+            })
+        }
+        .max(96.0) as u32;
+        let callback = Box::new(|chosen: usize| unsafe {
+            crate::tray::activate(chosen, false);
+        });
+        unsafe {
+            crate::menu::show(anchor, dpi, items, callback);
         }
     }
 
@@ -1501,6 +1699,25 @@ pub unsafe fn refresh_bars() {    let targets: Vec<isize> =
     }
 }
 
+/// Opens the notification panel from the first bar (used by the toast).
+pub unsafe fn open_notifications() {
+    let Some(hwnd) = existing_bar() else {
+        return;
+    };
+    let Some(taskbar) = state(hwnd) else {
+        return;
+    };
+    let mut bar = RECT::default();
+    if GetWindowRect(hwnd, &mut bar).is_ok() {
+        crate::notify::toggle_panel(bar, taskbar.config.edge, GetDpiForWindow(hwnd));
+    }
+}
+
+fn existing_bar() -> Option<HWND> {
+    let target = BARS.with(|bars| bars.borrow().first().map(|(hwnd, _)| *hwnd));
+    target.map(|handle| HWND(handle as *mut _))
+}
+
 /// Repaints every bar without re-enumerating windows.
 pub unsafe fn repaint_bars() {
     let targets: Vec<isize> =
@@ -1554,8 +1771,19 @@ fn current_clock() -> String {
     format!("{:02}:{:02}", time.wHour, time.wMinute)
 }
 
-unsafe fn text_format(
+unsafe fn glyph_text_format(
     factory: &IDWriteFactory,
+    size: f32,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let format = create_format(factory, FONT_GLYPHS, size)
+        .or_else(|_| create_format(factory, FONT_FALLBACK, size))?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(format)
+}
+
+unsafe fn text_format(    factory: &IDWriteFactory,
     size: f32,
     alignment: DWRITE_TEXT_ALIGNMENT,
 ) -> windows::core::Result<IDWriteTextFormat> {
@@ -1707,6 +1935,17 @@ pub unsafe extern "system" fn wndproc(
                     }
                     Some(Hit::Group(index)) => taskbar.activate_group(index),
                     Some(Hit::Tray(index)) => crate::tray::activate(index, false),
+                    Some(Hit::TrayOverflow) => taskbar.show_tray_menu(),
+                    Some(Hit::Notifications) => {
+                        let mut bar = RECT::default();
+                        if GetWindowRect(hwnd, &mut bar).is_ok() {
+                            crate::notify::toggle_panel(
+                                bar,
+                                taskbar.config.edge,
+                                GetDpiForWindow(hwnd),
+                            );
+                        }
+                    }
                     Some(Hit::Clock) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
@@ -1754,6 +1993,8 @@ pub unsafe extern "system" fn wndproc(
                 match taskbar.hit_test(x, y) {
                     Some(Hit::Group(index)) => taskbar.show_group_menu(index),
                     Some(Hit::Tray(index)) => crate::tray::activate(index, true),
+                    Some(Hit::TrayOverflow) => taskbar.show_tray_menu(),
+                    Some(Hit::Notifications) => crate::notify::clear(),
                     Some(Hit::Start) | Some(Hit::Clock) => taskbar.show_shell_menu(),
                     None => taskbar.show_shell_menu(),
                 }

@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{Interface, PCWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("RustShellMenu");
 const WINDOW_TITLE: PCWSTR = w!("RustShell Menu");
@@ -36,6 +36,8 @@ const ITEM_HEIGHT: f32 = 32.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const PADDING: f32 = 5.0;
 const TEXT_PADDING: f32 = 14.0;
+const ICON_COLUMN: f32 = 26.0;
+const ICON_SIZE: f32 = 16.0;
 const MIN_WIDTH: f32 = 190.0;
 const MAX_WIDTH: f32 = 420.0;
 
@@ -88,6 +90,7 @@ pub struct Item {
     pub label: String,
     pub enabled: bool,
     pub separator: bool,
+    pub icon: Option<HICON>,
 }
 
 impl Item {
@@ -96,6 +99,16 @@ impl Item {
             label: label.into(),
             enabled: true,
             separator: false,
+            icon: None,
+        }
+    }
+
+    pub fn with_icon(label: impl Into<String>, icon: HICON) -> Self {
+        Self {
+            label: label.into(),
+            enabled: true,
+            separator: false,
+            icon: Some(icon),
         }
     }
 
@@ -104,6 +117,7 @@ impl Item {
             label: label.into(),
             enabled: false,
             separator: false,
+            icon: None,
         }
     }
 
@@ -118,6 +132,7 @@ struct Row {
     rect: D2D_RECT_F,
     separator_y: Option<f32>,
     enabled: bool,
+    icon: Option<HICON>,
 }
 
 pub struct Menu {
@@ -125,6 +140,7 @@ pub struct Menu {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
+    gdi: Option<ID2D1GdiInteropRenderTarget>,
     background: Option<ID2D1SolidColorBrush>,
     border: Option<ID2D1SolidColorBrush>,
     hover: Option<ID2D1SolidColorBrush>,
@@ -133,13 +149,13 @@ pub struct Menu {
     accent: Option<ID2D1SolidColorBrush>,
     format: IDWriteTextFormat,
     rows: Vec<Row>,
-    hovered: Option<usize>,
-    callback: Option<Box<dyn FnMut(usize)>>,
+    hovered: Option<usize>,    callback: Option<Box<dyn FnMut(usize)>>,
     tracking_mouse: bool,
     width: f32,
     height: f32,
     anchor: RECT,
     dpi: u32,
+    has_icons: bool,
 }
 
 impl Menu {
@@ -151,6 +167,7 @@ impl Menu {
             d2d,
             dwrite,
             target: None,
+            gdi: None,
             background: None,
             border: None,
             hover: None,
@@ -166,6 +183,7 @@ impl Menu {
             height: ITEM_HEIGHT + PADDING * 2.0,
             anchor: RECT::default(),
             dpi: 96,
+            has_icons: false,
         })
     }
 
@@ -186,7 +204,7 @@ impl Menu {
                     },
                     dpiX: dpi,
                     dpiY: dpi,
-                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                     minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
                 };
                 let hwnd_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -203,6 +221,7 @@ impl Menu {
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
                 self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
                 self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
                 self.target = Some(target);
             }
             Some(target) => {
@@ -236,9 +255,11 @@ impl Menu {
         let mut widest = 0.0f32;
         let mut rows = Vec::new();
         let mut y = PADDING;
+        let mut has_icons = false;
         for (index, item) in items.into_iter().enumerate() {
             let label: Vec<u16> = item.label.encode_utf16().collect();
             widest = widest.max(self.measure(&label));
+            has_icons |= item.icon.is_some();
             let separator = item.separator && index > 0;
             let separator_y = if separator {
                 y += SEPARATOR_HEIGHT;
@@ -256,11 +277,14 @@ impl Menu {
                 },
                 separator_y,
                 enabled: item.enabled,
+                icon: item.icon,
             });
             y += ITEM_HEIGHT;
         }
 
-        let width = (widest + TEXT_PADDING * 2.0).clamp(MIN_WIDTH, MAX_WIDTH);
+        let icon_column = if has_icons { ICON_COLUMN } else { 0.0 };
+        let width =
+            (widest + TEXT_PADDING * 2.0 + icon_column).clamp(MIN_WIDTH, MAX_WIDTH);
         for row in &mut rows {
             row.rect.right = PADDING + width;
         }
@@ -268,6 +292,7 @@ impl Menu {
         self.hovered = None;
         self.width = width;
         self.height = y + PADDING;
+        self.has_icons = has_icons;
     }
 
     unsafe fn place(&mut self, anchor: RECT, dpi: u32) {
@@ -383,7 +408,9 @@ impl Menu {
                 continue;
             };
             let layout = D2D_RECT_F {
-                left: row.rect.left + TEXT_PADDING,
+                left: row.rect.left
+                    + TEXT_PADDING
+                    + if self.has_icons { ICON_COLUMN } else { 0.0 },
                 top: row.rect.top,
                 right: row.rect.right - TEXT_PADDING * 0.5,
                 bottom: row.rect.bottom,
@@ -400,7 +427,31 @@ impl Menu {
             target.PopAxisAlignedClip();
         }
 
+        self.draw_row_icons(&target);
+
         let _ = target.EndDraw(None, None);
+    }
+
+    unsafe fn draw_row_icons(&self, target: &ID2D1HwndRenderTarget) {
+        let _ = target;
+        let Some(gdi) = &self.gdi else {
+            return;
+        };
+        let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+        let Ok(hdc) = gdi.GetDC(D2D1_DC_INITIALIZE_MODE_COPY) else {
+            return;
+        };
+        for row in &self.rows {
+            let Some(icon) = row.icon else {
+                continue;
+            };
+            let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
+            let x = ((row.rect.left + 9.0) * scale).round() as i32;
+            let y = (((row.rect.top + row.rect.bottom) * 0.5 - ICON_SIZE * 0.5) * scale).round()
+                as i32;
+            let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
+        }
+        let _ = gdi.ReleaseDC(None);
     }
 
     fn row_at(&self, x: f32, y: f32) -> Option<usize> {

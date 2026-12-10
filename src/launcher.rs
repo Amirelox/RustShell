@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -25,7 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     ABE_TOP, BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
@@ -45,6 +45,12 @@ const SEARCH_HEIGHT: f32 = 40.0;
 const LIST_TOP: f32 = PADDING * 2.0 + SEARCH_HEIGHT;
 const ITEM_HEIGHT: f32 = 40.0;
 const ICON_SIZE: f32 = 20.0;
+const PIN_COLUMNS: usize = 4;
+const PIN_TILE_HEIGHT: f32 = 88.0;
+const PIN_ICON_SIZE: f32 = 32.0;
+const RECENT_ROW_HEIGHT: f32 = 36.0;
+const SECTION_HEADER: f32 = 26.0;
+const MAX_RECENT_SHOWN: usize = 5;
 const APP_CACHE_MILLIS: u64 = 300_000;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 
@@ -102,6 +108,8 @@ const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("pl-PL");
 const HINT: &str = "Szukaj aplikacji…";
 const EMPTY_HINT: &str = "Brak wyników";
+const PINNED_LABEL: &str = "PRZYPIĘTE";
+const RECENT_LABEL: &str = "OSTATNIE";
 
 static LAUNCHER_HWND: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -148,12 +156,14 @@ pub unsafe fn toggle(anchor: Anchor) {
 
     if let Some(state) = state(hwnd) {
         state.reload_if_stale();
+        state.rebuild_views();
         state.query.clear();
         state.selection = 0;
         state.scroll = 0;
         state.hovered = None;
         state.last_size = D2D_SIZE_F::default();
         state.rebuild_filtered();
+        state.layout_sections();
         position(hwnd, anchor);
         state.anchor = Some(anchor);
     }
@@ -267,8 +277,23 @@ struct AppEntry {
     name: String,
     name_wide: Vec<u16>,
     path: Vec<u16>,
+    path_text: String,
     icon: Option<HICON>,
     icon_tried: bool,
+}
+
+/// Position of one clickable entry inside the launcher.
+struct Slot {
+    rect: D2D_RECT_F,
+    app: usize,
+    tile: bool,
+}
+
+struct IconJob {
+    app: usize,
+    x: f32,
+    y: f32,
+    size: f32,
 }
 
 impl Drop for AppEntry {
@@ -306,6 +331,13 @@ pub struct Launcher {
     tracking_mouse: bool,
     last_size: D2D_SIZE_F,
     anchor: Option<Anchor>,
+    pins: crate::pins::Pins,
+    pinned_indices: Vec<usize>,
+    recent_indices: Vec<usize>,
+    slots: Vec<Slot>,
+    headers: Vec<(f32, &'static str)>,
+    tile_format: IDWriteTextFormat,
+    section_format: IDWriteTextFormat,
 }
 
 impl Launcher {
@@ -314,8 +346,10 @@ impl Launcher {
         let search_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let item_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let hint_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let tile_format = text_format(&dwrite, 11.5, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let section_format = text_format(&dwrite, 10.5, DWRITE_TEXT_ALIGNMENT_LEADING)?;
 
-        Ok(Self {
+        let mut launcher = Self {
             hwnd,
             d2d,
             dwrite,
@@ -342,7 +376,18 @@ impl Launcher {
             tracking_mouse: false,
             last_size: D2D_SIZE_F::default(),
             anchor: None,
-        })
+            pins: crate::pins::Pins::default(),
+            pinned_indices: Vec::new(),
+            recent_indices: Vec::new(),
+            slots: Vec::new(),
+            headers: Vec::new(),
+            tile_format,
+            section_format,
+        };
+
+        launcher.pins = crate::pins::Pins::load();
+        launcher.rebuild_views();
+        Ok(launcher)
     }
 
     unsafe fn ensure_target(&mut self) -> windows::core::Result<()> {
@@ -403,6 +448,239 @@ impl Launcher {
         }
         self.apps = load_apps();
         self.apps_loaded = now;
+        self.rebuild_views();
+    }
+
+    /// Finds the catalog entry for `path`, adding a synthetic one when the app
+    /// is not on the Start Menu (a pinned executable, for instance).
+    fn ensure_entry(&mut self, name: &str, path: &str) -> usize {
+        let key = path.to_lowercase();
+        if let Some(index) = self
+            .apps
+            .iter()
+            .position(|app| app.path_text.to_lowercase() == key)
+        {
+            return index;
+        }
+
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        wide.push(0);
+        self.apps.push(AppEntry {
+            name: name.to_string(),
+            name_wide: name.encode_utf16().collect(),
+            path: wide,
+            path_text: path.to_string(),
+            icon: None,
+            icon_tried: false,
+        });
+        self.apps.len() - 1
+    }
+
+    fn rebuild_views(&mut self) {
+        let pinned = self.pins.pinned.clone();
+        let recent = self.pins.recent.clone();
+
+        self.pinned_indices.clear();
+        for entry in &pinned {
+            let index = self.ensure_entry(&entry.name, &entry.path);
+            self.pinned_indices.push(index);
+        }
+
+        self.recent_indices.clear();
+        for entry in &recent {
+            if self.pins.is_pinned(&entry.path) {
+                continue;
+            }
+            let index = self.ensure_entry(&entry.name, &entry.path);
+            self.recent_indices.push(index);
+        }
+        self.recent_indices.truncate(MAX_RECENT_SHOWN);
+    }
+
+    /// Lays out the idle (`query` empty) view: pinned tiles, then recent rows.
+    fn layout_sections(&mut self) {
+        self.slots.clear();
+        self.headers.clear();
+
+        let width = if self.last_size.width > 0.0 {
+            self.last_size.width
+        } else {
+            WIDTH_DIPS
+        };
+        let mut y = LIST_TOP;
+
+        let pinned = std::mem::take(&mut self.pinned_indices);
+        if !pinned.is_empty() {
+            self.headers.push((y, PINNED_LABEL));
+            y += SECTION_HEADER;
+            let tile_width = (width - PADDING * 2.0) / PIN_COLUMNS as f32;
+            for (index, app) in pinned.iter().enumerate() {
+                let row = index / PIN_COLUMNS;
+                let column = index % PIN_COLUMNS;
+                let left = PADDING + column as f32 * tile_width;
+                let top = y + row as f32 * PIN_TILE_HEIGHT;
+                self.slots.push(Slot {
+                    rect: D2D_RECT_F {
+                        left: left + 2.0,
+                        top,
+                        right: left + tile_width - 2.0,
+                        bottom: top + PIN_TILE_HEIGHT - 4.0,
+                    },
+                    app: *app,
+                    tile: true,
+                });
+            }
+            y += pinned.len().div_ceil(PIN_COLUMNS) as f32 * PIN_TILE_HEIGHT;
+        }
+        self.pinned_indices = pinned;
+
+        let recent = std::mem::take(&mut self.recent_indices);
+        if !recent.is_empty() {
+            self.headers.push((y, RECENT_LABEL));
+            y += SECTION_HEADER;
+            for (index, app) in recent.iter().enumerate() {
+                let top = y + index as f32 * RECENT_ROW_HEIGHT;
+                self.slots.push(Slot {
+                    rect: D2D_RECT_F {
+                        left: PADDING,
+                        top,
+                        right: width - PADDING,
+                        bottom: top + RECENT_ROW_HEIGHT - 2.0,
+                    },
+                    app: *app,
+                    tile: false,
+                });
+            }
+        }
+        self.recent_indices = recent;
+
+        if self.selection >= self.slots.len() {
+            self.selection = self.slots.len().saturating_sub(1);
+        }
+    }
+
+    /// Grid aware cursor movement for the idle view.
+    fn move_selection(&mut self, key: u16) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let pinned = self.slots.iter().filter(|slot| slot.tile).count();
+        let last = self.slots.len() - 1;
+        let current = self.selection.min(last);
+
+        let next = if key == VK_UP.0 {
+            if current < pinned {
+                if current >= PIN_COLUMNS {
+                    current - PIN_COLUMNS
+                } else {
+                    // leaving the tile grid upwards goes to the last tile row
+                    let rows = pinned.div_ceil(PIN_COLUMNS);
+                    ((rows - 1) * PIN_COLUMNS + current).min(pinned - 1)
+                }
+            } else if current > pinned {
+                current - 1
+            } else {
+                pinned.saturating_sub(PIN_COLUMNS)
+            }
+        } else if key == VK_DOWN.0 {
+            if current < pinned {
+                let candidate = current + PIN_COLUMNS;
+                if candidate < pinned {
+                    candidate
+                } else if pinned <= last {
+                    pinned
+                } else {
+                    current
+                }
+            } else if current < last {
+                current + 1
+            } else {
+                current
+            }
+        } else if key == VK_LEFT.0 {
+            if current < pinned {
+                current.saturating_sub(1)
+            } else {
+                current
+            }
+        } else if key == VK_RIGHT.0 {
+            if current < pinned {
+                (current + 1).min(pinned - 1)
+            } else {
+                current
+            }
+        } else {
+            return;
+        };
+        self.selection = next.min(last);
+    }
+
+    fn slot_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            x >= slot.rect.left && x < slot.rect.right && y >= slot.rect.top && y < slot.rect.bottom
+        })
+    }
+
+    fn show_item_menu(&mut self, position: usize) {
+        let app_index = if self.query.is_empty() {
+            match self.slots.get(position) {
+                Some(slot) => slot.app,
+                None => return,
+            }
+        } else {
+            match self.filtered.get(position) {
+                Some(index) => *index,
+                None => return,
+            }
+        };
+
+        let name = self.apps[app_index].name.clone();
+        let path = self.apps[app_index].path_text.clone();
+        let pinned_now = self.pins.is_pinned(&path);
+        let items = vec![
+            crate::menu::Item::new(if pinned_now {
+                "Odepnij od Start"
+            } else {
+                "Przypnij do Start"
+            }),
+            crate::menu::Item::new("Uruchom").with_separator(),
+        ];
+
+        let hwnd = self.hwnd;
+        let callback = Box::new(move |chosen: usize| unsafe {
+            let Some(launcher) = state(hwnd) else {
+                return;
+            };
+            match chosen {
+                0 => {
+                    if !launcher.pins.unpin(&path) {
+                        launcher.pins.pin(&name, &path);
+                    }
+                    launcher.rebuild_views();
+                    launcher.layout_sections();
+                    launcher.selection = 0;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                1 => {
+                    let index = launcher.ensure_entry(&name, &path);
+                    launcher.launch_index(index);
+                }
+                _ => {}
+            }
+        });
+
+        let mut cursor = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+        let dpi = unsafe { crate::gfx::dpi_at(cursor).max(96.0) as u32 };
+        let anchor = RECT {
+            left: cursor.x,
+            top: cursor.y,
+            right: cursor.x + 1,
+            bottom: cursor.y + 1,
+        };
+        unsafe { crate::menu::show(anchor, dpi, items, callback) };
     }
 
     fn rebuild_filtered(&mut self) {
@@ -444,7 +722,13 @@ impl Launcher {
     }
 
     fn item_at(&self, x: f32, y: f32) -> Option<usize> {
-        if y < LIST_TOP || self.last_size.height <= 0.0 || self.filtered.is_empty() {
+        if self.last_size.height <= 0.0 {
+            return None;
+        }
+        if self.query.is_empty() {
+            return self.slot_at(x, y);
+        }
+        if y < LIST_TOP || self.filtered.is_empty() {
             return None;
         }
         if x < PADDING || x > self.last_size.width - PADDING {
@@ -460,10 +744,23 @@ impl Launcher {
     }
 
     unsafe fn launch_selected(&mut self) {
-        if let Some(&app_index) = self.filtered.get(self.selection) {
-            launch(&self.apps[app_index]);
-            hide(self.hwnd);
+        if self.query.is_empty() {
+            if let Some(index) = self.slots.get(self.selection).map(|slot| slot.app) {
+                self.launch_index(index);
+            }
+            return;
         }
+        if let Some(&app_index) = self.filtered.get(self.selection) {
+            self.launch_index(app_index);
+        }
+    }
+
+    unsafe fn launch_index(&mut self, index: usize) {
+        let name = self.apps[index].name.clone();
+        let path = self.apps[index].path_text.clone();
+        launch(&self.apps[index]);
+        self.pins.record(&name, &path, now_millis() / 1000);
+        hide(self.hwnd);
     }
 
     fn measure(&self, text: &[u16]) -> windows::core::Result<f32> {
@@ -576,113 +873,234 @@ impl Launcher {
             target.FillRectangle(&separator, border);
         }
 
-        let visible = self.visible_items().max(1);
-        let start = self.scroll.min(self.filtered.len());
-        let end = (start + visible).min(self.filtered.len());
-
-        for position in start..end {
-            let app_index = self.filtered[position];
-            let row = position - start;
-            let top = LIST_TOP + row as f32 * ITEM_HEIGHT;
-            let rect = D2D_RECT_F {
-                left: PADDING,
-                top,
-                right: size.width - PADDING,
-                bottom: top + ITEM_HEIGHT - 2.0,
-            };
-
-            let selected = position == self.selection;
-            let hovered = self.hovered == Some(position);
-            if selected || hovered {
-                let brush = if selected {
-                    self.active.as_ref()
-                } else {
-                    self.hover.as_ref()
-                };
-                if let Some(brush) = brush {
-                    let rounded = D2D1_ROUNDED_RECT {
-                        rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    };
-                    target.FillRoundedRectangle(&rounded, brush);
-                }
-            }
-
-            let app = &self.apps[app_index];
-            if let Some(brush) = &self.text {
-                let layout = D2D_RECT_F {
-                    left: rect.left + 48.0,
-                    top: rect.top,
-                    right: rect.right - 10.0,
-                    bottom: rect.bottom,
-                };
-                target.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                target.DrawText(
-                    &app.name_wide,
-                    &self.item_format,
-                    &layout,
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                target.PopAxisAlignedClip();
-            }
+        let mut jobs: Vec<IconJob> = Vec::new();
+        if self.query.is_empty() {
+            self.layout_sections();
+            self.draw_sections(&target, size, &mut jobs);
+        } else {
+            self.draw_results(&target, size, &mut jobs);
         }
-
-        if self.filtered.is_empty() {
-            if let Some(muted) = &self.muted {
-                let text: Vec<u16> = EMPTY_HINT.encode_utf16().collect();
-                let layout = D2D_RECT_F {
-                    left: PADDING,
-                    top: LIST_TOP,
-                    right: size.width - PADDING,
-                    bottom: size.height - PADDING,
-                };
-                target.DrawText(
-                    &text,
-                    &self.hint_format,
-                    &layout,
-                    muted,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-        }
-
-        for position in start..end {
-            let app_index = self.filtered[position];
-            if !self.apps[app_index].icon_tried {
-                self.apps[app_index].icon = icon_for(&self.apps[app_index].path);
-                self.apps[app_index].icon_tried = true;
-            }
-        }
-
-        self.draw_icons(start, end);
+        self.draw_icon_jobs(jobs);
 
         let _ = target.EndDraw(None, None);
     }
 
-    unsafe fn draw_icons(&self, start: usize, end: usize) {
+    fn draw_sections(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        size: D2D_SIZE_F,
+        jobs: &mut Vec<IconJob>,
+    ) {
+        unsafe {
+            for (top, label) in &self.headers {
+                let glyphs: Vec<u16> = label.encode_utf16().collect();
+                if let Some(muted) = &self.muted {
+                    target.DrawText(
+                        &glyphs,
+                        &self.section_format,
+                        &D2D_RECT_F {
+                            left: PADDING + 4.0,
+                            top: *top,
+                            right: size.width - PADDING,
+                            bottom: *top + SECTION_HEADER,
+                        },
+                        muted,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            let slots = std::mem::take(&mut self.slots);
+            for (index, slot) in slots.iter().enumerate() {
+                let selected = index == self.selection;
+                let hovered = self.hovered == Some(index);
+                if selected || hovered {
+                    let brush = if selected {
+                        self.active.as_ref()
+                    } else {
+                        self.hover.as_ref()
+                    };
+                    if let Some(brush) = brush {
+                        let rounded = D2D1_ROUNDED_RECT {
+                            rect: slot.rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        target.FillRoundedRectangle(&rounded, brush);
+                    }
+                }
+
+                let app = &self.apps[slot.app];
+                if slot.tile {
+                    if let Some(brush) = &self.text {
+                        let layout = D2D_RECT_F {
+                            left: slot.rect.left + 4.0,
+                            top: slot.rect.top + 46.0,
+                            right: slot.rect.right - 4.0,
+                            bottom: slot.rect.bottom - 2.0,
+                        };
+                        target.PushAxisAlignedClip(&slot.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        target.DrawText(
+                            &app.name_wide,
+                            &self.tile_format,
+                            &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        target.PopAxisAlignedClip();
+                    }
+                    jobs.push(IconJob {
+                        app: slot.app,
+                        x: (slot.rect.left + slot.rect.right) * 0.5 - PIN_ICON_SIZE * 0.5,
+                        y: slot.rect.top + 8.0,
+                        size: PIN_ICON_SIZE,
+                    });
+                } else {
+                    if let Some(brush) = &self.text {
+                        let layout = D2D_RECT_F {
+                            left: slot.rect.left + 48.0,
+                            top: slot.rect.top,
+                            right: slot.rect.right - 10.0,
+                            bottom: slot.rect.bottom,
+                        };
+                        target.PushAxisAlignedClip(&slot.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        target.DrawText(
+                            &app.name_wide,
+                            &self.item_format,
+                            &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        target.PopAxisAlignedClip();
+                    }
+                    jobs.push(IconJob {
+                        app: slot.app,
+                        x: slot.rect.left + 14.0,
+                        y: slot.rect.top + (RECENT_ROW_HEIGHT - 2.0 - ICON_SIZE) * 0.5,
+                        size: ICON_SIZE,
+                    });
+                }
+            }
+            self.slots = slots;
+        }
+    }
+
+    fn draw_results(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        size: D2D_SIZE_F,
+        jobs: &mut Vec<IconJob>,
+    ) {
+        let visible = self.visible_items().max(1);
+        let start = self.scroll.min(self.filtered.len());
+        let end = (start + visible).min(self.filtered.len());
+
+        unsafe {
+            for position in start..end {
+                let app_index = self.filtered[position];
+                let row = position - start;
+                let top = LIST_TOP + row as f32 * ITEM_HEIGHT;
+                let rect = D2D_RECT_F {
+                    left: PADDING,
+                    top,
+                    right: size.width - PADDING,
+                    bottom: top + ITEM_HEIGHT - 2.0,
+                };
+
+                let selected = position == self.selection;
+                let hovered = self.hovered == Some(position);
+                if selected || hovered {
+                    let brush = if selected {
+                        self.active.as_ref()
+                    } else {
+                        self.hover.as_ref()
+                    };
+                    if let Some(brush) = brush {
+                        let rounded = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        target.FillRoundedRectangle(&rounded, brush);
+                    }
+                }
+
+                let app = &self.apps[app_index];
+                if let Some(brush) = &self.text {
+                    let layout = D2D_RECT_F {
+                        left: rect.left + 48.0,
+                        top: rect.top,
+                        right: rect.right - 10.0,
+                        bottom: rect.bottom,
+                    };
+                    target.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    target.DrawText(
+                        &app.name_wide,
+                        &self.item_format,
+                        &layout,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    target.PopAxisAlignedClip();
+                }
+
+                jobs.push(IconJob {
+                    app: app_index,
+                    x: rect.left + 14.0,
+                    y: rect.top + (ITEM_HEIGHT - 2.0 - ICON_SIZE) * 0.5,
+                    size: ICON_SIZE,
+                });
+            }
+
+            if self.filtered.is_empty() {
+                if let Some(muted) = &self.muted {
+                    let text: Vec<u16> = EMPTY_HINT.encode_utf16().collect();
+                    let layout = D2D_RECT_F {
+                        left: PADDING,
+                        top: LIST_TOP,
+                        right: size.width - PADDING,
+                        bottom: size.height - PADDING,
+                    };
+                    target.DrawText(
+                        &text,
+                        &self.hint_format,
+                        &layout,
+                        muted,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_icon_jobs(&mut self, jobs: Vec<IconJob>) {
+        for job in &jobs {
+            if !self.apps[job.app].icon_tried {
+                self.apps[job.app].icon = icon_for(&self.apps[job.app].path);
+                self.apps[job.app].icon_tried = true;
+            }
+        }
+
         let Some(gdi) = &self.gdi else {
             return;
         };
-        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
-        let scale = dpi / 96.0;
+        let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
         let Ok(hdc) = gdi.GetDC(D2D1_DC_INITIALIZE_MODE_COPY) else {
             return;
         };
 
-        for position in start..end {
-            let app_index = self.filtered[position];
-            let Some(icon) = self.apps[app_index].icon else {
+        for job in &jobs {
+            let Some(icon) = self.apps[job.app].icon else {
                 continue;
             };
-            let row = position - start;
-            let top = LIST_TOP + row as f32 * ITEM_HEIGHT;
-            let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
-            let x = ((PADDING + 14.0) * scale).round() as i32;
-            let y = ((top + (ITEM_HEIGHT - 2.0 - ICON_SIZE) * 0.5) * scale).round() as i32;
+            let pixels = (job.size * scale).round().max(1.0) as i32;
+            let x = (job.x * scale).round() as i32;
+            let y = (job.y * scale).round() as i32;
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
 
@@ -828,6 +1246,7 @@ unsafe fn load_uwp(entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
                 .encode_utf16()
                 .chain(Some(0))
                 .collect(),
+            path_text: format!("shell:AppsFolder\\{id}"),
             icon: None,
             icon_tried: false,
         });
@@ -893,6 +1312,7 @@ fn walk(dir: &Path, depth: u32, entries: &mut Vec<AppEntry>, seen: &mut HashSet<
             name: name.to_string(),
             name_wide: name.encode_utf16().collect(),
             path: wide_path(&path),
+            path_text: path.to_string_lossy().into_owned(),
             icon: None,
             icon_tried: false,
         });
@@ -1029,16 +1449,23 @@ pub unsafe extern "system" fn wndproc(
                     launcher.scroll = 0;
                     launcher.rebuild_filtered();
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                } else if key_matches(key, VK_UP) {
-                    launcher.selection = launcher.selection.saturating_sub(1);
-                    launcher.ensure_selection_visible();
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                } else if key_matches(key, VK_DOWN) {
-                    if !launcher.filtered.is_empty() {
-                        launcher.selection =
-                            (launcher.selection + 1).min(launcher.filtered.len() - 1);
+                } else if key_matches(key, VK_UP)
+                    || key_matches(key, VK_DOWN)
+                    || key_matches(key, VK_LEFT)
+                    || key_matches(key, VK_RIGHT)
+                {
+                    if launcher.query.is_empty() {
+                        launcher.move_selection(key);
+                    } else if key_matches(key, VK_UP) {
+                        launcher.selection = launcher.selection.saturating_sub(1);
+                        launcher.ensure_selection_visible();
+                    } else if key_matches(key, VK_DOWN) {
+                        if !launcher.filtered.is_empty() {
+                            launcher.selection =
+                                (launcher.selection + 1).min(launcher.filtered.len() - 1);
+                        }
+                        launcher.ensure_selection_visible();
                     }
-                    launcher.ensure_selection_visible();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else if key_matches(key, VK_PRIOR) {
                     launcher.selection = launcher
@@ -1108,6 +1535,16 @@ pub unsafe extern "system" fn wndproc(
                 if let Some(position) = launcher.item_at(x, y) {
                     launcher.selection = position;
                     launcher.launch_selected();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some(launcher) = state(hwnd) {
+                let (x, y) = launcher.mouse_dips(lparam);
+                if let Some(position) = launcher.item_at(x, y) {
+                    launcher.selection = position;
+                    launcher.show_item_menu(position);
                 }
             }
             LRESULT(0)

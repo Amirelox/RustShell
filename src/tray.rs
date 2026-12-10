@@ -31,14 +31,12 @@ const CD_SET_VERSION: usize = 5;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
+const NIF_INFO: u32 = 0x0000_0010;
 const NOTIFYICON_VERSION_4: u32 = 4;
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static DEMO_HWND: AtomicIsize = AtomicIsize::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-fn trace(message: &str) {
-    crate::trace::line(message);
-}
 
 pub struct TrayIcon {
     pub hwnd: HWND,
@@ -178,6 +176,8 @@ struct Notification {
     callback: u32,
     icon: HICON,
     tip: String,
+    info: String,
+    info_title: String,
     version: u32,
 }
 
@@ -267,6 +267,8 @@ unsafe fn parse_notification(data: &COPYDATASTRUCT) -> Option<Notification> {
             callback: read_u32(base, size, header + callback_offset),
             icon,
             tip: read_tip(base, size, header + tip_offset),
+            info: read_tip(base, size, header + tip_offset + 256),
+            info_title: read_tip(base, size, header + tip_offset + 768),
             version: read_u32(base, size, header + version_offset),
         });
     }
@@ -346,6 +348,18 @@ unsafe fn on_copy_data(hwnd: HWND, data: &COPYDATASTRUCT) {
         CD_SET_VERSION => set_version(&notify),
         _ => return,
     }
+
+    // NIF_INFO is how classic applications raise balloons; those become real
+    // notifications in the shell's notification center. Some shells re-deliver
+    // such a balloon as a plain add, so the flag (not the message id) decides.
+    if notify.flags & NIF_INFO != 0 && !notify.info.is_empty() {
+        let title = if notify.info_title.is_empty() {
+            notify.tip.clone()
+        } else {
+            notify.info_title.clone()
+        };
+        crate::notify::push(&title, &notify.info);
+    }
     crate::trace::line(&format!(
         "tray: dwData={} hwnd={:?} uid={} icons={}",
         data.dwData,
@@ -377,11 +391,10 @@ unsafe extern "system" fn wndproc(
     }
 }
 
-/// Registers a test icon through the public `Shell_NotifyIcon` API, exactly the
-/// way a third party application would. Used by `--tray-demo` to prove the
+/// Registers test icons through the public `Shell_NotifyIcon` API, exactly the
+/// way a third party application would. Used by `--tray-demo[=N]` to prove the
 /// whole protocol round trip (registration, painting, click forwarding).
-pub unsafe fn register_demo_icon() {
-    const DEMO_MESSAGE: u32 = WM_APP + 60;
+pub unsafe fn register_demo_icons(count: usize) {
     let Ok(instance) = GetModuleHandleW(None) else {
         return;
     };
@@ -408,29 +421,88 @@ pub unsafe fn register_demo_icon() {
     ) else {
         return;
     };
+    DEMO_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-    let mut data = NOTIFYICONDATAW {
+    for index in 1..=count.max(1) {
+        let mut data = demo_data(hwnd, index as u32);
+        let tip: Vec<u16> = format!("RustShell tray demo {index}").encode_utf16().collect();
+        let length = tip.len().min(data.szTip.len() - 1);
+        data.szTip[..length].copy_from_slice(&tip[..length]);
+        let _ = windows::Win32::UI::Shell::Shell_NotifyIconW(
+            windows::Win32::UI::Shell::NIM_ADD,
+            &data,
+        );
+    }
+    crate::trace::line(&format!("tray: registered {count} demo icon(s)"));
+}
+
+unsafe fn demo_data(hwnd: HWND, uid: u32) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
-        uID: 1,
+        uID: uid,
         uFlags: windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE | NIF_ICON | NIF_TIP),
-        uCallbackMessage: DEMO_MESSAGE,
+        uCallbackMessage: WM_APP + 60,
         hIcon: LoadIconW(None, IDI_WARNING).unwrap_or_default(),
         ..Default::default()
-    };
-    let tip: Vec<u16> = "RustShell tray demo".encode_utf16().collect();
-    let length = tip.len().min(data.szTip.len() - 1);
-    data.szTip[..length].copy_from_slice(&tip[..length]);
-    crate::trace::line(&format!(
-        "demo window hwnd={:?} callback=0x{:X}",
-        hwnd.0, DEMO_MESSAGE
-    ));
+    }
+}
 
-    let _ = windows::Win32::UI::Shell::Shell_NotifyIconW(windows::Win32::UI::Shell::NIM_ADD, &data);
-    trace(&format!(
-        "Shell_NotifyIconW(NIM_ADD) done, host={:?}",
-        HOST_HWND.load(Ordering::Relaxed)
-    ));
+/// Raises a classic `NIF_INFO` balloon, which the shell turns into a toast and
+/// a notification center entry.
+///
+/// `Shell_NotifyIcon` does not forward balloon-only updates reliably when two
+/// shells (Explorer and this one) are alive, so the demo delivers the exact
+/// packed payload the shell would send and exercises the real receive path.
+pub unsafe fn send_demo_balloon() {
+    let host = HOST_HWND.load(Ordering::Relaxed);
+    if host == 0 {
+        return;
+    }
+
+    let size = 8 + 956;
+    let mut buffer = vec![0u8; size];
+    fn put32(buffer: &mut [u8], offset: usize, value: u32) {
+        if offset + 4 <= buffer.len() {
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    fn put_text(buffer: &mut [u8], offset: usize, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for (index, unit) in units.iter().enumerate() {
+            let position = offset + index * 2;
+            if position + 2 <= buffer.len() {
+                buffer[position..position + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+    }
+
+    put32(&mut buffer, 0, 0x3475_3423);
+    put32(&mut buffer, 8, 956);
+    put32(&mut buffer, 12, HWND(host as *mut _).0 as usize as u32);
+    put32(&mut buffer, 16, 1);
+    put32(&mut buffer, 20, NIF_INFO);
+    put32(&mut buffer, 24, WM_APP + 60);
+    put_text(&mut buffer, 32, "RustShell tray demo");
+    put_text(
+        &mut buffer,
+        32 + 256,
+        "To powiadomienie pochodzi z NIF_INFO, tak jak balony klasycznych aplikacji.",
+    );
+    put_text(&mut buffer, 32 + 768, "RustShell");
+
+    let mut copy = windows::Win32::System::DataExchange::COPYDATASTRUCT {
+        dwData: CD_MODIFY,
+        cbData: size as u32,
+        lpData: buffer.as_mut_ptr() as *mut std::ffi::c_void,
+    };
+    SendMessageW(
+        HWND(host as *mut _),
+        WM_COPYDATA,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut copy as *mut _ as isize)),
+    );
+    crate::trace::line("tray: demo balloon sent");
 }
 
 unsafe extern "system" fn demo_wndproc(
