@@ -185,6 +185,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mute_toggle_flips_the_endpoint() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let Some(original) = crate::audio::volume().map(|volume| {
+                let muted = crate::audio::muted();
+                (volume, muted)
+            }) else {
+                eprintln!("brak urzadzenia audio - pomijam test");
+                return;
+            };
+
+            crate::audio::toggle_mute();
+            let after = crate::audio::muted();
+            assert_ne!(after, original.1, "SetMute nie zmienil stanu wyciszenia");
+
+            crate::audio::toggle_mute();
+            assert_eq!(crate::audio::muted(), original.1, "stan nie wrocil do poczatkowego");
+        }
+    }
+
+    #[test]
     fn converts_scalar_percentages() {
         assert_eq!(percent_from_scalar(0.0), 0);
         assert_eq!(percent_from_scalar(0.5), 50);

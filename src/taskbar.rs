@@ -44,6 +44,7 @@ const TRAY_ICON: f32 = 16.0;
 const MAX_TRAY_VISIBLE: usize = 6;
 const TRAY_OVERFLOW_SLOT: f32 = 22.0;
 const NOTIFY_SLOT: f32 = 28.0;
+const TASKVIEW_SLOT: f32 = 30.0;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
@@ -96,6 +97,8 @@ const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
 const LOCALE: PCWSTR = w!("en-US");
 const GLYPH_BELL: &str = "\u{E7ED}";
+const GLYPH_TASKVIEW: &str = "\u{E7C4}";
+const GLYPH_SETTINGS: &str = "\u{E713}";
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -165,6 +168,8 @@ enum Hit {
     Tray(usize),
     TrayOverflow,
     Notifications,
+    QuickSettings,
+    TaskView,
 }
 
 struct GroupWindow {
@@ -252,6 +257,8 @@ pub struct Taskbar {
     tray_rect: D2D_RECT_F,
     overflow_rect: D2D_RECT_F,
     notify_rect: D2D_RECT_F,
+    quicksettings_rect: D2D_RECT_F,
+    taskview_rect: D2D_RECT_F,
     visible_tray: usize,
     foreground: HWND,
     dpi_hint: f32,
@@ -296,6 +303,8 @@ impl Taskbar {
             tray_rect: D2D_RECT_F::default(),
             overflow_rect: D2D_RECT_F::default(),
             notify_rect: D2D_RECT_F::default(),
+            quicksettings_rect: D2D_RECT_F::default(),
+            taskview_rect: D2D_RECT_F::default(),
             visible_tray: 0,
             foreground: HWND::default(),
             dpi_hint: 0.0,
@@ -670,8 +679,22 @@ impl Taskbar {
             right: self.tray_rect.left,
             bottom,
         };
-        let available_right = (self.notify_rect.left - BUTTON_GAP).max(self.start_rect.right);
-        let mut x = self.start_rect.right + BUTTON_GAP;
+        self.quicksettings_rect = D2D_RECT_F {
+            left: (self.notify_rect.left - NOTIFY_SLOT).max(self.start_rect.right),
+            top,
+            right: self.notify_rect.left,
+            bottom,
+        };
+        self.taskview_rect = D2D_RECT_F {
+            left: (self.start_rect.right + BUTTON_GAP).min(self.quicksettings_rect.left),
+            top,
+            right: (self.start_rect.right + BUTTON_GAP + TASKVIEW_SLOT)
+                .min(self.quicksettings_rect.left),
+            bottom,
+        };
+        let available_right =
+            (self.quicksettings_rect.left - BUTTON_GAP).max(self.start_rect.right);
+        let mut x = self.taskview_rect.right + BUTTON_GAP;
         for group in &mut self.groups {
             let right = (x + BUTTON_WIDTH).min(available_right);
             group.rect = if right - x >= 48.0 {
@@ -771,6 +794,18 @@ impl Taskbar {
 
         self.draw_tray_highlight(&target);
         self.draw_notify_button(&target);
+        self.draw_glyph_button(
+            &target,
+            self.quicksettings_rect,
+            GLYPH_SETTINGS,
+            self.hovered == Some(Hit::QuickSettings) || crate::quicksettings::is_open(),
+        );
+        self.draw_glyph_button(
+            &target,
+            self.taskview_rect,
+            GLYPH_TASKVIEW,
+            self.hovered == Some(Hit::TaskView) || crate::taskview::is_open(),
+        );
         self.draw_icons();
 
         if let Some(muted) = &self.muted {
@@ -951,6 +986,56 @@ impl Taskbar {
         let _ = gdi.ReleaseDC(None);
     }
 
+    fn draw_glyph_button(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        glyph: &str,
+        highlighted: bool,
+    ) {
+        if rect.right <= rect.left {
+            return;
+        }
+        unsafe {
+            if highlighted {
+                if let Some(hover) = &self.hover {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rect.left + 2.0,
+                            top: rect.top + 4.0,
+                            right: rect.right - 2.0,
+                            bottom: rect.bottom - 4.0,
+                        },
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, hover);
+                }
+            }
+            let glyphs: Vec<u16> = glyph.encode_utf16().collect();
+            let brush = if highlighted {
+                self.text.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            if let Some(brush) = brush {
+                target.DrawText(
+                    &glyphs,
+                    &self.glyph_format,
+                    &D2D_RECT_F {
+                        left: rect.left,
+                        top: rect.top + 4.0,
+                        right: rect.right,
+                        bottom: rect.bottom - 4.0,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
     fn draw_notify_button(&self, target: &ID2D1HwndRenderTarget) {
         if self.notify_rect.right <= self.notify_rect.left {
             return;
@@ -1117,6 +1202,16 @@ impl Taskbar {
         }
         if self.notify_rect.right > self.notify_rect.left && contains(self.notify_rect, x, y) {
             return Some(Hit::Notifications);
+        }
+        if self.quicksettings_rect.right > self.quicksettings_rect.left
+            && contains(self.quicksettings_rect, x, y)
+        {
+            return Some(Hit::QuickSettings);
+        }
+        if self.taskview_rect.right > self.taskview_rect.left
+            && contains(self.taskview_rect, x, y)
+        {
+            return Some(Hit::TaskView);
         }
         if self.tray_rect.right > self.tray_rect.left && contains(self.tray_rect, x, y) {
             let index = ((x - self.tray_icon_left()) / TRAY_SLOT) as usize;
@@ -1946,6 +2041,17 @@ pub unsafe extern "system" fn wndproc(
                             );
                         }
                     }
+                    Some(Hit::QuickSettings) => {
+                        let mut bar = RECT::default();
+                        if GetWindowRect(hwnd, &mut bar).is_ok() {
+                            crate::quicksettings::toggle(
+                                bar,
+                                taskbar.config.edge,
+                                GetDpiForWindow(hwnd),
+                            );
+                        }
+                    }
+                    Some(Hit::TaskView) => crate::taskview::show(),
                     Some(Hit::Clock) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
@@ -1995,6 +2101,16 @@ pub unsafe extern "system" fn wndproc(
                     Some(Hit::Tray(index)) => crate::tray::activate(index, true),
                     Some(Hit::TrayOverflow) => taskbar.show_tray_menu(),
                     Some(Hit::Notifications) => crate::notify::clear(),
+                    Some(Hit::QuickSettings) => crate::quicksettings::toggle(
+                        {
+                            let mut bar = RECT::default();
+                            let _ = GetWindowRect(hwnd, &mut bar);
+                            bar
+                        },
+                        taskbar.config.edge,
+                        GetDpiForWindow(hwnd),
+                    ),
+                    Some(Hit::TaskView) => crate::taskview::show(),
                     Some(Hit::Start) | Some(Hit::Clock) => taskbar.show_shell_menu(),
                     None => taskbar.show_shell_menu(),
                 }
