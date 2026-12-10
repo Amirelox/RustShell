@@ -223,6 +223,8 @@ pub struct Taskbar {
     tracking_mouse: bool,
     tooltip_text: Option<String>,
     theme: crate::theme::Theme,
+    /// Last rectangle handed to `ABM_SETPOS`; avoids desktop repaint storms.
+    applied_rect: Option<RECT>,
 }
 
 impl Taskbar {
@@ -279,6 +281,7 @@ impl Taskbar {
             tracking_mouse: false,
             tooltip_text: None,
             theme,
+            applied_rect: None,
         })
     }
 
@@ -322,6 +325,7 @@ impl Taskbar {
         };
         SHAppBarMessage(ABM_REMOVE, &mut data);
         self.appbar_registered = false;
+        self.applied_rect = None;
     }
 
     unsafe fn position(&mut self) {
@@ -388,7 +392,10 @@ impl Taskbar {
             _ => rect.top = rect.bottom - height,
         }
 
-        if self.appbar_registered {
+        // ABM_SETPOS makes Explorer re-layout every appbar and forces the
+        // desktop to resize and repaint. Skip it when nothing changed: a
+        // repaint storm is what turns a broken wallpaper into a black desktop.
+        if self.appbar_registered && self.applied_rect != Some(rect) {
             let mut data = APPBARDATA {
                 cbSize: size_of::<APPBARDATA>() as u32,
                 hWnd: self.hwnd,
@@ -399,6 +406,7 @@ impl Taskbar {
             };
             SHAppBarMessage(ABM_SETPOS, &mut data);
             rect = data.rc;
+            self.applied_rect = Some(rect);
         }
 
         if !current_rect_known || current != rect {
