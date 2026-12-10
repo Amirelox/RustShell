@@ -1907,6 +1907,7 @@ fn current_date() -> String {
 /// True when another visible taskbar (Explorer's) occupies a monitor edge.
 /// AppBars must dock to a monitor edge to reserve space, so with Explorer alive
 /// the bottom edge is taken and we have to use the top one.
+#[allow(dead_code)] // used when deciding where to dock on multi-monitor setups
 pub unsafe fn bottom_edge_taken() -> bool {
     struct Search {
         found: bool,
