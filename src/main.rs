@@ -14,6 +14,7 @@ mod taskbar;
 mod taskview;
 mod theme;
 mod tokens;
+mod wallpaper;
 mod tooltip;
 mod trace;
 mod tray;
@@ -58,7 +59,7 @@ unsafe extern "system" fn host_wndproc(
 }
 
 fn main() -> windows::core::Result<()> {
-    let config = taskbar::Config::from_args();
+    let mut config = taskbar::Config::from_args();
     for argument in std::env::args().skip(1) {
         if let Some(value) = argument.strip_prefix("--theme=") {
             match value {
@@ -70,6 +71,30 @@ fn main() -> windows::core::Result<()> {
         }
     }
     trace::init();
+
+    let wallpaper = wallpaper::inspect();
+    let wallpaper_broken = matches!(wallpaper.verdict, wallpaper::Verdict::Broken { .. });
+    if wallpaper_broken {
+        trace::line(&format!("wallpaper: {}", wallpaper::describe(&wallpaper)));
+        if std::env::args().any(|argument| argument == "--fix-wallpaper") {
+            if let wallpaper::Verdict::Broken {
+                fallback: Some(candidate),
+            } = &wallpaper.verdict
+            {
+                if wallpaper::apply(candidate) {
+                    trace::line(&format!("wallpaper: restored {candidate}"));
+                }
+            }
+        }
+        // A registered appbar resizes the desktop, and that resize makes
+        // Windows re-read the missing file and paint black. Float instead.
+        if config.reserve_space {
+            config.reserve_space = false;
+            trace::line(
+                "wallpaper: broken reference, falling back to overlay so the desktop is not resized",
+            );
+        }
+    }
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -117,6 +142,9 @@ fn main() -> windows::core::Result<()> {
         )?;
         taskbar::set_host(host);
         let _ = osd::install_hotkeys();
+        if wallpaper_broken {
+            notify::push("Tapeta nie istnieje", &wallpaper::describe(&wallpaper));
+        }
 
         if let Ok(tray_host) = tray::ensure_host() {
             // Keep the tray window out of the way of the shell host.

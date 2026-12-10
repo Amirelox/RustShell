@@ -312,6 +312,10 @@ impl Taskbar {
             ..Default::default()
         };
         self.appbar_registered = SHAppBarMessage(ABM_NEW, &mut data) != 0;
+        crate::trace::line(&format!(
+            "appbar: ABM_NEW hwnd={:?} registered={}",
+            self.hwnd.0, self.appbar_registered
+        ));
     }
 
     unsafe fn unregister_appbar(&mut self) {
@@ -407,6 +411,10 @@ impl Taskbar {
             SHAppBarMessage(ABM_SETPOS, &mut data);
             rect = data.rc;
             self.applied_rect = Some(rect);
+            crate::trace::line(&format!(
+                "appbar: ABM_SETPOS -> ({},{})-({},{})",
+                rect.left, rect.top, rect.right, rect.bottom
+            ));
         }
 
         if !current_rect_known || current != rect {

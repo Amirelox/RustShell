@@ -188,7 +188,7 @@ fn read_dword(path: PCWSTR, name: &str) -> Option<u32> {
 }
 
 #[allow(dead_code)]
-fn read_string(path: PCWSTR, name: &str) -> Option<String> {
+pub(crate) fn read_string(path: PCWSTR, name: &str) -> Option<String> {
     let name = wide(name);
     let mut buffer = [0u16; 256];
     let mut size = (buffer.len() * 2) as u32;
