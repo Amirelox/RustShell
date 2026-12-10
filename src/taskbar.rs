@@ -34,63 +34,20 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const BASE_HEIGHT_DIPS: f32 = 48.0;
 const TIMER_ID: usize = 1;
-const START_WIDTH: f32 = 40.0;
+const START_WIDTH: f32 = crate::tokens::START_WIDTH;
 const BUTTON_WIDTH: f32 = 160.0;
 const BUTTON_GAP: f32 = 4.0;
 const ICON_SIZE: f32 = 20.0;
-const CLOCK_AREA: f32 = 84.0;
-const TRAY_SLOT: f32 = 26.0;
+const CLOCK_AREA: f32 = crate::tokens::CLOCK_WIDTH;
+const TRAY_SLOT: f32 = crate::tokens::TRAY_SLOT;
 const TRAY_ICON: f32 = 16.0;
 const MAX_TRAY_VISIBLE: usize = 6;
-const TRAY_OVERFLOW_SLOT: f32 = 22.0;
+const TRAY_OVERFLOW_SLOT: f32 = crate::tokens::TRAY_OVERFLOW_WIDTH;
 const NOTIFY_SLOT: f32 = 28.0;
 const TASKVIEW_SLOT: f32 = 30.0;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
-
-const BG: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.098,
-    g: 0.102,
-    b: 0.110,
-    a: 1.0,
-};
-const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.20,
-    g: 0.21,
-    b: 0.23,
-    a: 1.0,
-};
-const HOVER: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.16,
-    g: 0.17,
-    b: 0.19,
-    a: 1.0,
-};
-const ACTIVE: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.21,
-    g: 0.22,
-    b: 0.25,
-    a: 1.0,
-};
-const TEXT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.95,
-    g: 0.95,
-    b: 0.96,
-    a: 1.0,
-};
-const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.72,
-    g: 0.74,
-    b: 0.78,
-    a: 1.0,
-};
-const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.30,
-    g: 0.76,
-    b: 1.0,
-    a: 1.0,
-};
 
 const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
@@ -265,11 +222,21 @@ pub struct Taskbar {
     hovered: Option<Hit>,
     tracking_mouse: bool,
     tooltip_text: Option<String>,
+    theme: crate::theme::Theme,
 }
 
 impl Taskbar {
     unsafe fn new(hwnd: HWND, config: Config, monitor: HMONITOR) -> windows::core::Result<Self> {
         let (d2d, dwrite) = crate::gfx::factories()?;
+        let theme = crate::theme::Theme::effective();
+        crate::trace::line(&format!(
+            "theme: dark={} accent=#{:02X}{:02X}{:02X} hc={}",
+            theme.dark,
+            (theme.accent.r * 255.0).round() as u8,
+            (theme.accent.g * 255.0).round() as u8,
+            (theme.accent.b * 255.0).round() as u8,
+            theme.high_contrast
+        ));
         let clock_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let count_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
@@ -311,6 +278,7 @@ impl Taskbar {
             hovered: None,
             tracking_mouse: false,
             tooltip_text: None,
+            theme,
         })
     }
 
@@ -502,13 +470,13 @@ impl Taskbar {
                 let target = self
                     .d2d
                     .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
-                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
-                self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
-                self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
-                self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
-                self.hover = Some(target.CreateSolidColorBrush(&HOVER, None)?);
-                self.active = Some(target.CreateSolidColorBrush(&ACTIVE, None)?);
-                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.background = Some(target.CreateSolidColorBrush(&self.theme.background, None)?);
+                self.border = Some(target.CreateSolidColorBrush(&self.theme.border, None)?);
+                self.text = Some(target.CreateSolidColorBrush(&self.theme.text, None)?);
+                self.muted = Some(target.CreateSolidColorBrush(&self.theme.muted, None)?);
+                self.hover = Some(target.CreateSolidColorBrush(&self.theme.hover, None)?);
+                self.active = Some(target.CreateSolidColorBrush(&self.theme.active, None)?);
+                self.accent = Some(target.CreateSolidColorBrush(&self.theme.accent, None)?);
                 self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
                 self.target = Some(target);
             }
@@ -641,7 +609,7 @@ impl Taskbar {
         self.clock_rect = D2D_RECT_F {
             left: clock_left,
             top,
-            right: size.width - 6.0,
+            right: size.width - crate::tokens::RIGHT_MARGIN,
             bottom,
         };
         let total = crate::tray::count();
@@ -731,7 +699,7 @@ impl Taskbar {
         };
 
         target.BeginDraw();
-        target.Clear(Some(&BG));
+        target.Clear(Some(&self.theme.background));
 
         let size = target.GetSize();
         self.layout(size);
@@ -2093,6 +2061,23 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            let theme = crate::theme::Theme::effective();
+            if let Some(taskbar) = state(hwnd) {
+                if theme != taskbar.theme {
+                    taskbar.theme = theme;
+                    // Brushes hold the old colours; recreate the whole target.
+                    taskbar.target = None;
+                    taskbar.gdi = None;
+                    crate::trace::line(&format!(
+                        "taskbar: theme switched to {}",
+                        if theme.dark { "dark" } else { "light" }
+                    ));
+                }
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);

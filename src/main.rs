@@ -12,6 +12,8 @@ mod pins;
 mod quicksettings;
 mod taskbar;
 mod taskview;
+mod theme;
+mod tokens;
 mod tooltip;
 mod trace;
 mod tray;
@@ -57,6 +59,16 @@ unsafe extern "system" fn host_wndproc(
 
 fn main() -> windows::core::Result<()> {
     let config = taskbar::Config::from_args();
+    for argument in std::env::args().skip(1) {
+        if let Some(value) = argument.strip_prefix("--theme=") {
+            match value {
+                "dark" => theme::set_override(Some(true)),
+                "light" => theme::set_override(Some(false)),
+                "auto" => theme::set_override(None),
+                _ => {}
+            }
+        }
+    }
     trace::init();
 
     unsafe {

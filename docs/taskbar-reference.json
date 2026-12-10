@@ -1,0 +1,614 @@
+﻿{
+    "Generated":  "2026-12-10T23:24:18.6272373+01:00",
+    "Bars":  [
+                 {
+                     "Handle":  196640,
+                     "Class":  "Shell_TrayWnd",
+                     "Left":  0,
+                     "Top":  1032,
+                     "Width":  1920,
+                     "Height":  48,
+                     "Dpi":  96
+                 },
+                 {
+                     "Handle":  65870,
+                     "Class":  "Shell_SecondaryTrayWnd",
+                     "Left":  1920,
+                     "Top":  1032,
+                     "Width":  1920,
+                     "Height":  48,
+                     "Dpi":  192
+                 }
+             ],
+    "Colors":  [
+                   {
+                       "Color":  "#1F2427",
+                       "R":  31,
+                       "G":  36,
+                       "B":  39,
+                       "Pixels":  690
+                   },
+                   {
+                       "Color":  "#1E2326",
+                       "R":  30,
+                       "G":  35,
+                       "B":  38,
+                       "Pixels":  649
+                   },
+                   {
+                       "Color":  "#1E2325",
+                       "R":  30,
+                       "G":  35,
+                       "B":  37,
+                       "Pixels":  499
+                   },
+                   {
+                       "Color":  "#1F2426",
+                       "R":  31,
+                       "G":  36,
+                       "B":  38,
+                       "Pixels":  445
+                   },
+                   {
+                       "Color":  "#1E2425",
+                       "R":  30,
+                       "G":  36,
+                       "B":  37,
+                       "Pixels":  369
+                   },
+                   {
+                       "Color":  "#1F2526",
+                       "R":  31,
+                       "G":  37,
+                       "B":  38,
+                       "Pixels":  351
+                   },
+                   {
+                       "Color":  "#1E2427",
+                       "R":  30,
+                       "G":  36,
+                       "B":  39,
+                       "Pixels":  338
+                   },
+                   {
+                       "Color":  "#202528",
+                       "R":  32,
+                       "G":  37,
+                       "B":  40,
+                       "Pixels":  324
+                   },
+                   {
+                       "Color":  "#1D2326",
+                       "R":  29,
+                       "G":  35,
+                       "B":  38,
+                       "Pixels":  287
+                   },
+                   {
+                       "Color":  "#1D2225",
+                       "R":  29,
+                       "G":  34,
+                       "B":  37,
+                       "Pixels":  276
+                   }
+               ],
+    "Elements":  [
+                     {
+                         "Depth":  0,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "Shell_TrayWnd",
+                         "Automation":  "",
+                         "X":  0,
+                         "Y":  1032,
+                         "Width":  1920,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  1,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "Windows.UI.Input.InputSite.WindowClass",
+                         "Automation":  "",
+                         "X":  0,
+                         "Y":  1032,
+                         "Width":  1920,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "Taskbar.TaskbarFrameAutomationPeer",
+                         "Automation":  "TaskbarFrame",
+                         "X":  0,
+                         "Y":  1032,
+                         "Width":  1920,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Start",
+                         "Class":  "ToggleButton",
+                         "Automation":  "StartButton",
+                         "X":  0,
+                         "Y":  1032,
+                         "Width":  55,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Wyszukaj",
+                         "Class":  "ToggleButton",
+                         "Automation":  "SearchButton",
+                         "X":  55,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  4,
+                         "Type":  "Image",
+                         "Name":  "",
+                         "Class":  "Microsoft.UI.Xaml.Controls.AnimatedVisualPlayer",
+                         "Automation":  "Icon",
+                         "X":  65,
+                         "Y":  1044,
+                         "Width":  24,
+                         "Height":  24
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Microsoft Teams — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: MSTeams_8wekyb3d8bbwe!MSTeams",
+                         "X":  99,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Microsoft Store — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+                         "X":  143,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Dropbox – promocja — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: C27EB4BA.DropboxOEM_xbfy0k16fey96!App",
+                         "X":  187,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Planet9 Stub — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: tw.com.ulic.planet9launch",
+                         "X":  231,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Eksplorator plików — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.Windows.Explorer",
+                         "X":  275,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Brave — 1 uruchomione okno — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Brave",
+                         "X":  319,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Emulator dla deweloperów Gier Google Play — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: {6D809377-6AF0-444B-8957-A3773F02200E}\\Google\\Play Games Developer Emulator\\Bootstrapper.exe",
+                         "X":  363,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Kalendarz — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+                         "X":  407,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Visual Studio Code — 1 uruchomione okno",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.VisualStudioCode",
+                         "X":  451,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Kalkulator — 1 uruchomione okno",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                         "X":  495,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Notatnik — 1 uruchomione okno",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                         "X":  539,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Pokaż ukryte ikony",
+                         "Class":  "SystemTray.NormalButton",
+                         "Automation":  "SystemTrayIcon",
+                         "X":  1687,
+                         "Y":  1032,
+                         "Width":  32,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Urządzenie może być nieaktualne. \nInstalacja aktualizacji...",
+                         "Class":  "SystemTray.NormalButton",
+                         "Automation":  "NotifyItemIcon",
+                         "X":  1719,
+                         "Y":  1032,
+                         "Width":  32,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Image",
+                         "Name":  "",
+                         "Class":  "Image",
+                         "Automation":  "",
+                         "X":  1727,
+                         "Y":  1048,
+                         "Width":  16,
+                         "Height":  16
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Sieć moto\nDostęp do Internetu",
+                         "Class":  "SystemTray.AccentButton",
+                         "Automation":  "SystemTrayIcon",
+                         "X":  1755,
+                         "Y":  1032,
+                         "Width":  24,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Głośność 2460G5 (NVIDIA High Definition Audio): 50%",
+                         "Class":  "SystemTray.OmniButtonCenter",
+                         "Automation":  "SystemTrayIcon",
+                         "X":  1783,
+                         "Y":  1032,
+                         "Width":  24,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Moc Stan baterii: w pełni naładowana 100%",
+                         "Class":  "SystemTray.AccentButton",
+                         "Automation":  "SystemTrayIcon",
+                         "X":  1811,
+                         "Y":  1032,
+                         "Width":  28,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Zegar 23:24\n‎10.‎12.‎2026",
+                         "Class":  "SystemTray.OmniButton",
+                         "Automation":  "SystemTrayIcon",
+                         "X":  1847,
+                         "Y":  1032,
+                         "Width":  65,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  1,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "TrayNotifyWnd",
+                         "Automation":  "",
+                         "X":  1687,
+                         "Y":  1032,
+                         "Width":  233,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  1,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "ReBarWindow32",
+                         "Automation":  "40965",
+                         "X":  55,
+                         "Y":  1032,
+                         "Width":  440,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Pane",
+                         "Name":  "Uruchomione aplikacje",
+                         "Class":  "MSTaskSwWClass",
+                         "Automation":  "",
+                         "X":  55,
+                         "Y":  1032,
+                         "Width":  440,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  0,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "Shell_SecondaryTrayWnd",
+                         "Automation":  "",
+                         "X":  1920,
+                         "Y":  1032,
+                         "Width":  1920,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  1,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "Windows.UI.Input.InputSite.WindowClass",
+                         "Automation":  "",
+                         "X":  1920,
+                         "Y":  1032,
+                         "Width":  960,
+                         "Height":  24
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "Taskbar.TaskbarFrameAutomationPeer",
+                         "Automation":  "TaskbarFrame",
+                         "X":  1920,
+                         "Y":  1032,
+                         "Width":  1920,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Start",
+                         "Class":  "ToggleButton",
+                         "Automation":  "StartButton",
+                         "X":  1920,
+                         "Y":  1032,
+                         "Width":  55,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Wyszukaj",
+                         "Class":  "ToggleButton",
+                         "Automation":  "SearchButton",
+                         "X":  1975,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  4,
+                         "Type":  "Image",
+                         "Name":  "",
+                         "Class":  "Microsoft.UI.Xaml.Controls.AnimatedVisualPlayer",
+                         "Automation":  "Icon",
+                         "X":  1985,
+                         "Y":  1044,
+                         "Width":  24,
+                         "Height":  24
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Microsoft Teams — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: MSTeams_8wekyb3d8bbwe!MSTeams",
+                         "X":  2019,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Microsoft Store — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+                         "X":  2063,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Dropbox – promocja — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: C27EB4BA.DropboxOEM_xbfy0k16fey96!App",
+                         "X":  2107,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Planet9 Stub — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: tw.com.ulic.planet9launch",
+                         "X":  2151,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Eksplorator plików — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.Windows.Explorer",
+                         "X":  2195,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Brave — 1 uruchomione okno — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Brave",
+                         "X":  2239,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Emulator dla deweloperów Gier Google Play — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: {6D809377-6AF0-444B-8957-A3773F02200E}\\Google\\Play Games Developer Emulator\\Bootstrapper.exe",
+                         "X":  2283,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Kalendarz — przypięto",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+                         "X":  2327,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Visual Studio Code — 1 uruchomione okno",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.VisualStudioCode",
+                         "X":  2371,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Kalkulator — 1 uruchomione okno",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                         "X":  2415,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  3,
+                         "Type":  "Button",
+                         "Name":  "Notatnik — 1 uruchomione okno",
+                         "Class":  "Taskbar.TaskListButtonAutomationPeer",
+                         "Automation":  "Appid: Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                         "X":  2459,
+                         "Y":  1032,
+                         "Width":  44,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Button",
+                         "Name":  "Zegar 23:24\n‎10.‎12.‎2026",
+                         "Class":  "SystemTray.OmniButton",
+                         "Automation":  "SystemTrayIcon",
+                         "X":  3767,
+                         "Y":  1032,
+                         "Width":  65,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  1,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "WorkerW",
+                         "Automation":  "",
+                         "X":  1975,
+                         "Y":  1032,
+                         "Width":  440,
+                         "Height":  48
+                     },
+                     {
+                         "Depth":  2,
+                         "Type":  "Pane",
+                         "Name":  "",
+                         "Class":  "MSTaskListWClass",
+                         "Automation":  "",
+                         "X":  1975,
+                         "Y":  1032,
+                         "Width":  440,
+                         "Height":  48
+                     }
+                 ]
+}
