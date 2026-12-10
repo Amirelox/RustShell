@@ -154,8 +154,14 @@ fn darken(color: D2D1_COLOR_F, factor: f32) -> D2D1_COLOR_F {
     )
 }
 
-pub fn set_override(dark: Option<bool>) {
-    OVERRIDE.store(
+/// Windows 11 centres the taskbar cluster by default (`TaskbarAl` = 1).
+pub fn taskbar_centered() -> bool {
+    const ADVANCED: PCWSTR =
+        windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    read_dword(ADVANCED, "TaskbarAl").unwrap_or(1) != 0
+}
+
+pub fn set_override(dark: Option<bool>) {    OVERRIDE.store(
         match dark {
             Some(true) => 1,
             Some(false) => -1,
@@ -169,7 +175,7 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-fn read_dword(path: PCWSTR, name: &str) -> Option<u32> {
+pub(crate) fn read_dword(path: PCWSTR, name: &str) -> Option<u32> {
     let name = wide(name);
     let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;

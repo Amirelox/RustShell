@@ -35,9 +35,9 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 const BASE_HEIGHT_DIPS: f32 = 48.0;
 const TIMER_ID: usize = 1;
 const START_WIDTH: f32 = crate::tokens::START_WIDTH;
-const BUTTON_WIDTH: f32 = 160.0;
-const BUTTON_GAP: f32 = 4.0;
-const ICON_SIZE: f32 = 20.0;
+const BUTTON_WIDTH: f32 = crate::tokens::APP_BUTTON_WIDTH;
+const BUTTON_GAP: f32 = crate::tokens::APP_BUTTON_GAP;
+const ICON_SIZE: f32 = crate::tokens::APP_ICON;
 const CLOCK_AREA: f32 = crate::tokens::CLOCK_WIDTH;
 const TRAY_SLOT: f32 = crate::tokens::TRAY_SLOT;
 const TRAY_ICON: f32 = 16.0;
@@ -132,6 +132,7 @@ enum Hit {
 struct GroupWindow {
     hwnd: HWND,
     title: String,
+    #[allow(dead_code)] // used by the window previews (T4)
     title_wide: Vec<u16>,
     icon: Option<HICON>,
 }
@@ -201,6 +202,9 @@ pub struct Taskbar {
     active: Option<ID2D1SolidColorBrush>,
     accent: Option<ID2D1SolidColorBrush>,
     clock_format: IDWriteTextFormat,
+    date_format: IDWriteTextFormat,
+    last_date: String,
+    #[allow(dead_code)] // used by the window previews (T4)
     task_format: IDWriteTextFormat,
     count_format: IDWriteTextFormat,
     glyph_format: IDWriteTextFormat,
@@ -239,7 +243,8 @@ impl Taskbar {
             (theme.accent.b * 255.0).round() as u8,
             theme.high_contrast
         ));
-        let clock_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        let clock_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        let date_format = text_format(&dwrite, 10.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let count_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let glyph_format = glyph_text_format(&dwrite, 13.0)?;
@@ -259,6 +264,8 @@ impl Taskbar {
             active: None,
             accent: None,
             clock_format,
+            date_format,
+            last_date: String::new(),
             task_format,
             count_format,
             glyph_format,
@@ -287,6 +294,7 @@ impl Taskbar {
 
     unsafe fn attach(&mut self) {
         self.last_clock = current_clock();
+        self.last_date = current_date();
         BARS.with(|bars| {
             let mut bars = bars.borrow_mut();
             if bars.is_empty() {
@@ -294,7 +302,6 @@ impl Taskbar {
             }
             bars.push((self.hwnd.0 as isize, self.monitor.0 as isize));
         });
-        self.register_appbar();
         self.position();
         self.refresh_windows();
         self.timer = SetTimer(Some(self.hwnd), TIMER_ID, 1000, None);
@@ -336,6 +343,14 @@ impl Taskbar {
         let Some(_guard) = PositionGuard::enter() else {
             return;
         };
+        // Explorer ignores ABM_SETPOS issued while the window is still hidden,
+        // so the registration happens on the first visible positioning pass.
+        if self.config.reserve_space
+            && !self.appbar_registered
+            && IsWindowVisible(self.hwnd).as_bool()
+        {
+            self.register_appbar();
+        }
         // The window may still be on the primary monitor right after creation,
         // so the bar height must come from the monitor it belongs to, not from
         // GetDpiForWindow. The hint is refreshed from WM_DPICHANGED and from
@@ -676,24 +691,52 @@ impl Taskbar {
                 .min(self.quicksettings_rect.left),
             bottom,
         };
+        let available_left = BUTTON_GAP;
         let available_right =
             (self.quicksettings_rect.left - BUTTON_GAP).max(self.start_rect.right);
-        let mut x = self.taskview_rect.right + BUTTON_GAP;
+
+        // Windows 11 centres the whole cluster (Start, Task View, app buttons)
+        // unless TaskbarAl asks for left alignment.
+        let apps_width = self.groups.len() as f32 * BUTTON_WIDTH
+            + self.groups.len().saturating_sub(1) as f32 * BUTTON_GAP;
+        let cluster_width = START_WIDTH + BUTTON_GAP + TASKVIEW_SLOT + BUTTON_GAP + apps_width;
+        let free = (available_right - available_left).max(0.0);
+        let mut x = if crate::theme::taskbar_centered() && free > cluster_width {
+            available_left + (free - cluster_width) * 0.5
+        } else {
+            available_left
+        };
+
+        self.start_rect = D2D_RECT_F {
+            left: x,
+            top: 0.0,
+            right: x + START_WIDTH,
+            bottom: size.height,
+        };
+        x = self.start_rect.right + BUTTON_GAP;
+        self.taskview_rect = D2D_RECT_F {
+            left: x,
+            top: 0.0,
+            right: (x + TASKVIEW_SLOT).min(available_right),
+            bottom: size.height,
+        };
+        x = self.taskview_rect.right + BUTTON_GAP;
+
         for group in &mut self.groups {
             let right = (x + BUTTON_WIDTH).min(available_right);
-            group.rect = if right - x >= 48.0 {
+            group.rect = if right - x >= 24.0 {
                 D2D_RECT_F {
                     left: x,
-                    top,
+                    top: 0.0,
                     right,
-                    bottom,
+                    bottom: size.height,
                 }
             } else {
                 D2D_RECT_F {
                     left: x,
-                    top,
+                    top: 0.0,
                     right: x,
-                    bottom,
+                    bottom: 0.0,
                 }
             };
             x = right + BUTTON_GAP;
@@ -740,39 +783,31 @@ impl Taskbar {
             let hovered = self.hovered == Some(Hit::Group(index));
             self.fill_button(&target, group.rect, active, hovered);
 
-            let display = &group.windows[group.display_index(self.foreground)];
-            let title_right = if group.windows.len() > 1 {
-                group.rect.right - 30.0
+            // icon-only button: the running indicator lives under the icon
+            let indicator = if active {
+                crate::tokens::INDICATOR_ACTIVE_WIDTH
             } else {
-                group.rect.right - 8.0
+                crate::tokens::INDICATOR_IDLE_WIDTH
             };
-            self.draw_group_text(
-                &target,
-                group.rect,
-                display,
-                title_right,
-                active,
-                size.height,
-            );
-
-            if group.windows.len() > 1 {
-                let count: Vec<u16> = group.windows.len().to_string().encode_utf16().collect();
-                if let Some(muted) = &self.muted {
-                    let layout = D2D_RECT_F {
-                        left: group.rect.right - 28.0,
-                        top: 0.0,
-                        right: group.rect.right - 8.0,
-                        bottom: size.height,
-                    };
-                    target.DrawText(
-                        &count,
-                        &self.count_format,
-                        &layout,
-                        muted,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
+            let brush = if active {
+                self.accent.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            if let Some(brush) = brush {
+                let center = (group.rect.left + group.rect.right) * 0.5;
+                let baseline = size.height - crate::tokens::INDICATOR_BOTTOM;
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: center - indicator * 0.5,
+                        top: baseline - crate::tokens::INDICATOR_HEIGHT,
+                        right: center + indicator * 0.5,
+                        bottom: baseline,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                target.FillRoundedRectangle(&rounded, brush);
             }
         }
 
@@ -804,16 +839,29 @@ impl Taskbar {
                 }
             }
             let clock: Vec<u16> = self.last_clock.encode_utf16().collect();
-            let layout = D2D_RECT_F {
-                left: self.clock_rect.left,
-                top: 0.0,
-                right: (self.clock_rect.right - 8.0).max(self.clock_rect.left),
-                bottom: size.height,
-            };
             target.DrawText(
                 &clock,
                 &self.clock_format,
-                &layout,
+                &D2D_RECT_F {
+                    left: self.clock_rect.left,
+                    top: 2.0,
+                    right: self.clock_rect.right,
+                    bottom: size.height * 0.5 + 2.0,
+                },
+                muted,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            let date: Vec<u16> = self.last_date.encode_utf16().collect();
+            target.DrawText(
+                &date,
+                &self.date_format,
+                &D2D_RECT_F {
+                    left: self.clock_rect.left,
+                    top: size.height * 0.5 + 2.0,
+                    right: self.clock_rect.right,
+                    bottom: size.height - 1.0,
+                },
                 muted,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
@@ -884,6 +932,7 @@ impl Taskbar {
         }
     }
 
+    #[allow(dead_code)] // used by the window previews (T4)
     unsafe fn draw_group_text(
         &self,
         target: &ID2D1HwndRenderTarget,
@@ -947,8 +996,9 @@ impl Taskbar {
                 continue;
             };
             let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
-            let x = ((group.rect.left + 8.0) * scale).round() as i32;
-            let center_y = (group.rect.top + group.rect.bottom) * 0.5;
+            let center_x = (group.rect.left + group.rect.right) * 0.5;
+            let x = ((center_x - ICON_SIZE * 0.5) * scale).round() as i32;
+            let center_y = (group.rect.top + group.rect.bottom) * 0.5 - 2.0;
             let y = ((center_y - ICON_SIZE * 0.5) * scale).round() as i32;
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
@@ -1377,12 +1427,11 @@ impl Taskbar {
 
     fn refresh_clock(&mut self) -> bool {
         let clock = current_clock();
-        if clock != self.last_clock {
-            self.last_clock = clock;
-            true
-        } else {
-            false
-        }
+        let date = current_date();
+        let changed = clock != self.last_clock || date != self.last_date;
+        self.last_clock = clock;
+        self.last_date = date;
+        changed
     }
 }
 
@@ -1848,6 +1897,38 @@ unsafe fn activate_window(target: HWND) {
 fn current_clock() -> String {
     let time = unsafe { GetLocalTime() };
     format!("{:02}:{:02}", time.wHour, time.wMinute)
+}
+
+fn current_date() -> String {
+    let time = unsafe { GetLocalTime() };
+    format!("{:02}.{:02}.{}", time.wDay, time.wMonth, time.wYear)
+}
+
+/// True when another visible taskbar (Explorer's) occupies a monitor edge.
+/// AppBars must dock to a monitor edge to reserve space, so with Explorer alive
+/// the bottom edge is taken and we have to use the top one.
+pub unsafe fn bottom_edge_taken() -> bool {
+    struct Search {
+        found: bool,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return true.into();
+        }
+        let mut class = [0u16; 128];
+        let length = GetClassNameW(hwnd, &mut class);
+        let name = String::from_utf16_lossy(&class[..length as usize]);
+        if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+            search.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+
+    let mut search = Search { found: false };
+    let _ = EnumWindows(Some(callback), LPARAM(&mut search as *mut Search as isize));
+    search.found
 }
 
 unsafe fn glyph_text_format(
