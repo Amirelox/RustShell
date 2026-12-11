@@ -9,6 +9,7 @@ mod menu;
 mod notify;
 mod osd;
 mod pins;
+mod previews;
 mod quicksettings;
 mod taskbar;
 mod taskview;

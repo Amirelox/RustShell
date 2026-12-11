@@ -24,16 +24,21 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
-    APPBARDATA, SHAppBarMessage,
+    APPBARDATA, SHAppBarMessage, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const BASE_HEIGHT_DIPS: f32 = 48.0;
 const TIMER_ID: usize = 1;
+const PREVIEW_TIMER: usize = 2;
+const PREVIEW_DELAY_MS: u32 = 300;
 const START_WIDTH: f32 = crate::tokens::START_WIDTH;
 const BUTTON_WIDTH: f32 = crate::tokens::APP_BUTTON_WIDTH;
 const BUTTON_GAP: f32 = crate::tokens::APP_BUTTON_GAP;
@@ -229,6 +234,9 @@ pub struct Taskbar {
     theme: crate::theme::Theme,
     /// Last rectangle handed to `ABM_SETPOS`; avoids desktop repaint storms.
     applied_rect: Option<RECT>,
+    hover_started: Option<(usize, u64)>,
+    dragging: Option<usize>,
+    drag_target: Option<usize>,
 }
 
 impl Taskbar {
@@ -289,6 +297,9 @@ impl Taskbar {
             tooltip_text: None,
             theme,
             applied_rect: None,
+            hover_started: None,
+            dragging: None,
+            drag_target: None,
         })
     }
 
@@ -1425,8 +1436,98 @@ impl Taskbar {
         activate_window(target);
     }
 
-    fn refresh_clock(&mut self) -> bool {
-        let clock = current_clock();
+    /// Starts the hover timer for window previews.
+    fn schedule_preview(&mut self, index: Option<usize>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        match index {
+            Some(index) if self.groups.get(index).map(|group| group.windows.len()).unwrap_or(0) > 1 => {
+                self.hover_started = Some((index, now));
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), PREVIEW_TIMER, PREVIEW_DELAY_MS, None);
+                }
+            }
+            _ => {
+                self.hover_started = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
+                }
+                unsafe {
+                    crate::previews::hide();
+                }
+            }
+        }
+    }
+
+    /// Called by the preview timer: shows the flyout if the pointer is still there.
+    unsafe fn fire_preview(&mut self) {
+        let Some((index, started)) = self.hover_started else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        if now.saturating_sub(started) < PREVIEW_DELAY_MS as u64 {
+            return;
+        }
+        let Some(group) = self.groups.get(index) else {
+            return;
+        };
+        if group.windows.len() < 2 {
+            return;
+        }
+
+        let members: Vec<(HWND, String)> = group
+            .windows
+            .iter()
+            .map(|window| (window.hwnd, window.title.clone()))
+            .collect();
+        let anchor = self.screen_rect(group.rect);
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as u32;
+        crate::previews::show(anchor, dpi, self.config.edge, &members);
+        let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
+    }
+
+    /// Opens a second instance of the application behind a group.
+    unsafe fn new_instance(&mut self, index: usize) {
+        let Some(group) = self.groups.get(index) else {
+            return;
+        };
+        let key = group.key.clone();
+        if !key.to_lowercase().ends_with(".exe") {
+            // Packaged apps have no launchable path here; fall back to activation.
+            self.activate_group(index);
+            return;
+        }
+        let wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+        let result = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        crate::trace::line(&format!("taskbar: new instance of {key} -> {}", result.0 as isize));
+    }
+
+    /// Moves a dragged group to `target` and persists the new order.
+    fn finish_drag(&mut self) {
+        if let (Some(from), Some(to)) = (self.dragging, self.drag_target) {
+            if from != to && from < self.groups.len() && to < self.groups.len() {
+                let group = self.groups.remove(from);
+                self.groups.insert(to, group);
+                crate::trace::line(&format!("taskbar: group moved {from} -> {to}"));
+            }
+        }
+        self.dragging = None;
+        self.drag_target = None;
+    }
+
+    fn refresh_clock(&mut self) -> bool {        let clock = current_clock();
         let date = current_date();
         let changed = clock != self.last_clock || date != self.last_date;
         self.last_clock = clock;
@@ -2030,6 +2131,10 @@ pub unsafe extern "system" fn wndproc(
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
+            } else if wparam.0 == PREVIEW_TIMER {
+                if let Some(taskbar) = state(hwnd) {
+                    taskbar.fire_preview();
+                }
             }
             LRESULT(0)
         }
@@ -2045,11 +2150,24 @@ pub unsafe extern "system" fn wndproc(
         WM_MOUSEMOVE => {
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
+                if taskbar.dragging.is_some() {
+                    if let Some(Hit::Group(index)) = taskbar.hit_test(x, y) {
+                        if taskbar.drag_target != Some(index) {
+                            taskbar.drag_target = Some(index);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 let hit = taskbar.hit_test(x, y);
                 if hit != taskbar.hovered {
                     taskbar.hovered = hit;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     taskbar.update_tooltip(hit);
+                    match hit {
+                        Some(Hit::Group(index)) => taskbar.schedule_preview(Some(index)),
+                        _ => taskbar.schedule_preview(None),
+                    }
                 }
                 if !taskbar.tracking_mouse {
                     let mut track = TRACKMOUSEEVENT {
@@ -2073,17 +2191,48 @@ pub unsafe extern "system" fn wndproc(
                 }
                 taskbar.tooltip_text = None;
                 crate::tooltip::hide();
+                // The preview flyout may sit under the pointer; do not close it.
+                if !crate::previews::contains_pointer() {
+                    taskbar.schedule_preview(None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if let Some(taskbar) = state(hwnd) {
+                let (x, y) = taskbar.mouse_dips(lparam);
+                if let Some(Hit::Group(index)) = taskbar.hit_test(x, y) {
+                    taskbar.new_instance(index);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(taskbar) = state(hwnd) {
+                let (x, y) = taskbar.mouse_dips(lparam);
+                if let Some(Hit::Group(index)) = taskbar.hit_test(x, y) {
+                    taskbar.dragging = Some(index);
+                    taskbar.drag_target = Some(index);
+                    let _ = SetCapture(hwnd);
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
-                crate::trace::line(&format!(
-                    "click {x},{y} -> {:?}",
-                    taskbar.hit_test(x, y)
-                ));
-                match taskbar.hit_test(x, y) {
+                let hit = taskbar.hit_test(x, y);
+                crate::trace::line(&format!("click {x},{y} -> {hit:?}"));
+
+                if taskbar.dragging.take().is_some() {
+                    let _ = ReleaseCapture();
+                    taskbar.finish_drag();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                taskbar.schedule_preview(None);
+
+                match hit {
                     Some(Hit::Start) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
@@ -2094,7 +2243,13 @@ pub unsafe extern "system" fn wndproc(
                             });
                         }
                     }
-                    Some(Hit::Group(index)) => taskbar.activate_group(index),
+                    Some(Hit::Group(index)) => {
+                        if GetKeyState(VK_SHIFT.0 as i32) < 0 || GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                            taskbar.new_instance(index);
+                        } else {
+                            taskbar.activate_group(index);
+                        }
+                    }
                     Some(Hit::Tray(index)) => crate::tray::activate(index, false),
                     Some(Hit::TrayOverflow) => taskbar.show_tray_menu(),
                     Some(Hit::Notifications) => {
@@ -2132,8 +2287,7 @@ pub unsafe extern "system" fn wndproc(
                 }
             }
             LRESULT(0)
-        }
-        WM_SIZE => {
+        }        WM_SIZE => {
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
