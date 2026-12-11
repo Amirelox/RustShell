@@ -51,6 +51,40 @@ const MAX_TRAY_VISIBLE: usize = crate::tray::INLINE_LIMIT;
 const TRAY_OVERFLOW_SLOT: f32 = crate::tokens::TRAY_OVERFLOW_WIDTH;
 const BELL_WIDTH: f32 = crate::tokens::BELL_WIDTH;
 const TASKVIEW_SLOT: f32 = crate::tokens::TASK_VIEW_WIDTH;
+const SEARCH_SLOT: f32 = crate::tokens::SEARCH_WIDTH;
+
+// Windows minimised by "Pokaż pulpit", restored on the next click.
+thread_local! {
+    static MINIMIZED: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+struct DesktopContext {
+    monitor: HMONITOR,
+    process_id: u32,
+    items: Vec<HWND>,
+}
+
+unsafe extern "system" fn collect_desktop_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let context = &mut *(lparam.0 as *mut DesktopContext);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    if let Ok(owner) = GetWindow(hwnd, GW_OWNER)
+        && !owner.is_invalid()
+    {
+        return BOOL(1);
+    }
+    let mut process_id = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+    if process_id == context.process_id {
+        return BOOL(1);
+    }
+    if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != context.monitor {
+        return BOOL(1);
+    }
+    context.items.push(hwnd);
+    BOOL(1)
+}
 const SYSTEM_TRAY_WIDTH: f32 = crate::tokens::SYSTEM_TRAY_WIDTH;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
@@ -62,6 +96,7 @@ const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
 const LOCALE: PCWSTR = w!("en-US");
 const GLYPH_BELL: &str = "\u{E7ED}";
 const GLYPH_TASKVIEW: &str = "\u{E7C4}";
+const GLYPH_SEARCH: &str = "\u{E721}";
 const GLYPH_WIFI: &str = "\u{E701}";
 const GLYPH_VOLUME: &str = "\u{E767}";
 const GLYPH_MUTE: &str = "\u{E74F}";
@@ -134,6 +169,8 @@ fn config() -> Config {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Start,
+    Search,
+    ShowDesktop,
     Group(usize),
     Clock,
     Tray(usize),
@@ -233,6 +270,8 @@ pub struct Taskbar {
     last_clock: String,
     groups: Vec<TaskGroup>,
     start_rect: D2D_RECT_F,
+    search_rect: D2D_RECT_F,
+    show_desktop_rect: D2D_RECT_F,
     clock_rect: D2D_RECT_F,
     tray_rect: D2D_RECT_F,
     overflow_rect: D2D_RECT_F,
@@ -305,6 +344,8 @@ impl Taskbar {
             last_clock: String::new(),
             groups: Vec::new(),
             start_rect: D2D_RECT_F::default(),
+            search_rect: D2D_RECT_F::default(),
+            show_desktop_rect: D2D_RECT_F::default(),
             clock_rect: D2D_RECT_F::default(),
             tray_rect: D2D_RECT_F::default(),
             overflow_rect: D2D_RECT_F::default(),
@@ -754,7 +795,13 @@ impl Taskbar {
 
         // Right side, from the screen edge inwards, matches Windows 11:
         // [clock][bell?][battery][volume][wifi][chevron][tray icons].
-        let clock_right = size.width - crate::tokens::RIGHT_MARGIN;
+        self.show_desktop_rect = D2D_RECT_F {
+            left: size.width - crate::tokens::RIGHT_MARGIN,
+            top,
+            right: size.width,
+            bottom,
+        };
+        let clock_right = self.show_desktop_rect.left;
         let clock_left = (clock_right - CLOCK_AREA).max(self.start_rect.right);
         self.clock_rect = D2D_RECT_F {
             left: clock_left,
@@ -827,7 +874,8 @@ impl Taskbar {
         // unless TaskbarAl asks for left alignment.
         let apps_width = self.groups.len() as f32 * BUTTON_WIDTH
             + self.groups.len().saturating_sub(1) as f32 * BUTTON_GAP;
-        let cluster_width = START_WIDTH + BUTTON_GAP + TASKVIEW_SLOT + BUTTON_GAP + apps_width;
+        let cluster_width =
+            START_WIDTH + SEARCH_SLOT + TASKVIEW_SLOT + apps_width + BUTTON_GAP * 2.0;
         let free = (available_right - available_left).max(0.0);
         let mut x = if crate::theme::taskbar_centered() && free > cluster_width {
             available_left + (free - cluster_width) * 0.5
@@ -841,7 +889,14 @@ impl Taskbar {
             right: x + START_WIDTH,
             bottom: size.height,
         };
-        x = self.start_rect.right + BUTTON_GAP;
+        x = self.start_rect.right;
+        self.search_rect = D2D_RECT_F {
+            left: x,
+            top: 0.0,
+            right: (x + SEARCH_SLOT).min(available_right),
+            bottom: size.height,
+        };
+        x = self.search_rect.right;
         self.taskview_rect = D2D_RECT_F {
             left: x,
             top: 0.0,
@@ -944,6 +999,28 @@ impl Taskbar {
 
         self.draw_tray_highlight(&target);
         self.draw_notify_button(&target);
+        self.draw_glyph_button(
+            &target,
+            self.search_rect,
+            GLYPH_SEARCH,
+            self.hovered == Some(Hit::Search) || crate::launcher::is_open(),
+        );
+        if self.hovered == Some(Hit::ShowDesktop) {
+            if let Some(brush) = &self.hover {
+                let strip = D2D_RECT_F {
+                    left: self.show_desktop_rect.left + 1.0,
+                    top: self.show_desktop_rect.top + 6.0,
+                    right: self.show_desktop_rect.right - 1.0,
+                    bottom: self.show_desktop_rect.bottom - 6.0,
+                };
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: strip,
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                };
+                target.FillRoundedRectangle(&rounded, brush);
+            }
+        }
         self.draw_system_tray(&target);
         self.draw_glyph_button(
             &target,
@@ -1427,6 +1504,14 @@ impl Taskbar {
         if contains(self.start_rect, x, y) {
             return Some(Hit::Start);
         }
+        if self.search_rect.right > self.search_rect.left && contains(self.search_rect, x, y) {
+            return Some(Hit::Search);
+        }
+        if self.show_desktop_rect.right > self.show_desktop_rect.left
+            && contains(self.show_desktop_rect, x, y)
+        {
+            return Some(Hit::ShowDesktop);
+        }
         for (index, group) in self.groups.iter().enumerate() {
             if group.rect.right > group.rect.left && contains(group.rect, x, y) {
                 return Some(Hit::Group(index));
@@ -1633,6 +1718,101 @@ impl Taskbar {
         }
     }
 
+    /// Minimises everything on this monitor, or restores what we minimised.
+    fn toggle_show_desktop(&mut self) {
+        unsafe {
+            let mut previously =
+                MINIMIZED.with(|list| list.borrow_mut().drain(..).collect::<Vec<_>>());
+            if !previously.is_empty() {
+                for hwnd in previously.drain(..) {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                crate::trace::line("taskbar: show desktop -> restore");
+                return;
+            }
+
+            let mut context = DesktopContext {
+                monitor: self.monitor,
+                process_id: std::process::id(),
+                items: Vec::new(),
+            };
+            let _ = EnumWindows(
+                Some(collect_desktop_window),
+                LPARAM(&mut context as *mut DesktopContext as isize),
+            );
+            for hwnd in &context.items {
+                if ShowWindow(*hwnd, SW_MINIMIZE).as_bool() {
+                    MINIMIZED.with(|list| list.borrow_mut().push(*hwnd));
+                }
+            }
+            crate::trace::line(&format!(
+                "taskbar: show desktop -> minimised {}",
+                context.items.len()
+            ));
+        }
+    }
+
+    /// Win+X: the quick links Windows offers when the Start button is
+    /// right-clicked.
+    fn show_admin_menu(&mut self) {
+        let mut bar = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut bar) };
+        let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) as u32 };
+        let entries: Vec<(&str, &str)> = vec![
+            ("System", "ms-settings:about"),
+            ("Menedżer urządzeń", "devmgmt.msc"),
+            ("Połączenia sieciowe", "ncpa.cpl"),
+            ("Zarządzanie dyskami", "diskmgmt.msc"),
+            ("Zarządzanie komputerem", "compmgmt.msc"),
+            ("Terminal", "wt.exe"),
+            ("Menedżer zadań", "taskmgr.exe"),
+            ("Ustawienia", "ms-settings:"),
+            ("Eksplorator plików", "explorer.exe"),
+            ("Pulpit", ""),
+            ("Zamknij lub wyloguj się", ""),
+        ];
+        let mut items = Vec::new();
+        for (index, (label, _command)) in entries.iter().enumerate() {
+            let item = if index == 7 {
+                crate::menu::Item::new(*label).with_separator()
+            } else {
+                crate::menu::Item::new(*label)
+            };
+            items.push(item);
+        }
+        let commands: Vec<String> = entries
+            .iter()
+            .map(|(_label, command)| command.to_string())
+            .collect();
+        let labels: Vec<String> = entries.iter().map(|(label, _)| label.to_string()).collect();
+        let callback = Box::new(move |chosen: usize| unsafe {
+            let Some(label) = labels.get(chosen) else {
+                return;
+            };
+            match label.as_str() {
+                "Pulpit" => crate::taskbar::minimize_all_bars(),
+                "Zamknij lub wyloguj się" => crate::taskbar::show_power_menu(),
+                _ => {
+                    let command = commands.get(chosen).cloned().unwrap_or_default();
+                    if !command.is_empty() {
+                        let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+                        ShellExecuteW(
+                            None,
+                            w!("open"),
+                            PCWSTR(wide.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+            }
+        });
+        unsafe {
+            crate::menu::show(bar, dpi, items, callback);
+        }
+    }
+
     fn show_shell_menu(&mut self) {
         let mut bar = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut bar) };
@@ -1645,14 +1825,37 @@ impl Taskbar {
             bottom: bar.bottom,
         };
         let dpi = unsafe { crate::gfx::dpi_at(cursor).max(96.0) as u32 };
+        // Windows 11 shows exactly these two entries on an empty taskbar area.
         let items = vec![
-            crate::menu::Item::new("Odśwież przyciski"),
-            crate::menu::Item::new("Zakończ RustShell").with_separator(),
+            crate::menu::Item::new("Menedżer zadań"),
+            crate::menu::Item::new("Ustawienia paska zadań"),
+            crate::menu::Item::new("Odśwież przyciski").with_separator(),
+            crate::menu::Item::new("Zakończ RustShell"),
         ];
         let callback = Box::new(|chosen: usize| unsafe {
             match chosen {
-                0 => refresh_bars(),
-                1 => close_all_bars(),
+                0 => {
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        w!("taskmgr.exe"),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                1 => {
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        w!("ms-settings:taskbar"),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                2 => refresh_bars(),
+                3 => close_all_bars(),
                 _ => {}
             }
         });
@@ -2380,6 +2583,60 @@ unsafe fn launch(path: &str) {
     crate::trace::line(&format!("taskbar: launch {path} -> {}", result.0 as isize));
 }
 
+/// "Pokaż pulpit" from the Win+X menu: minimises every bar's monitor.
+pub unsafe fn minimize_all_bars() {
+    let handles: Vec<isize> =
+        BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
+    for handle in handles {
+        if let Some(taskbar) = state(HWND(handle as *mut _)) {
+            taskbar.toggle_show_desktop();
+        }
+    }
+}
+
+/// Power actions shared by the Start footer and the Win+X menu.
+pub unsafe fn show_power_menu() {
+    let items = vec![
+        crate::menu::Item::new("Uśpij"),
+        crate::menu::Item::new("Restart"),
+        crate::menu::Item::new("Zamknij"),
+        crate::menu::Item::new("Wyloguj się").with_separator_first(true),
+    ];
+    let callback = Box::new(|chosen: usize| unsafe {
+        match chosen {
+            0 => {
+                let _ = windows::Win32::System::Power::SetSuspendState(0, 0, 0);
+            }
+            choice => {
+                let command = match choice {
+                    1 => "shutdown /r /t 0",
+                    2 => "shutdown /s /t 0",
+                    _ => "shutdown /l",
+                };
+                let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("cmd.exe"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    SW_HIDE,
+                );
+            }
+        }
+    });
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let dpi = crate::gfx::dpi_at(cursor).max(96.0) as u32;
+    let anchor = RECT {
+        left: cursor.x,
+        top: cursor.y,
+        right: cursor.x + 1,
+        bottom: cursor.y + 1,
+    };
+    crate::menu::show(anchor, dpi, items, callback);
+}
+
 /// Re-enumerates windows on every bar.
 pub unsafe fn refresh_bars() {
     let targets: Vec<isize> =
@@ -2755,7 +3012,7 @@ pub unsafe extern "system" fn wndproc(
                 taskbar.schedule_preview(None);
 
                 match hit {
-                    Some(Hit::Start) => {
+                    Some(Hit::Start) | Some(Hit::Search) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
                             crate::launcher::toggle(crate::launcher::Anchor {
@@ -2775,6 +3032,7 @@ pub unsafe extern "system" fn wndproc(
                         }
                     }
                     Some(Hit::Tray(index)) => crate::tray::activate(index, false),
+                    Some(Hit::ShowDesktop) => taskbar.toggle_show_desktop(),
                     Some(Hit::TrayOverflow) => {
                         let anchor = taskbar.screen_rect(taskbar.overflow_rect);
                         let dpi = crate::gfx::dpi_at(POINT {
@@ -2930,8 +3188,10 @@ pub unsafe extern "system" fn wndproc(
                         GetDpiForWindow(hwnd),
                     ),
                     Some(Hit::TaskView) => crate::taskview::show(),
-                    Some(Hit::Start) | Some(Hit::Clock) => taskbar.show_shell_menu(),
+                    Some(Hit::Start) => taskbar.show_admin_menu(),
+                    Some(Hit::Clock) => taskbar.show_shell_menu(),
                     None => taskbar.show_shell_menu(),
+                    Some(Hit::ShowDesktop) | Some(Hit::Search) => {}
                 }
             }
             LRESULT(0)
