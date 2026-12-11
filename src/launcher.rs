@@ -38,21 +38,25 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 const CLASS_NAME: PCWSTR = w!("RustShellLauncher");
 const WINDOW_TITLE: PCWSTR = w!("RustShell Launcher");
 
-const WIDTH_DIPS: f32 = 560.0;
-const MAX_HEIGHT_DIPS: f32 = 480.0;
+const WIDTH_DIPS: f32 = 808.0;
+const MAX_HEIGHT_DIPS: f32 = 760.0;
 const PADDING: f32 = 8.0;
 const SEARCH_HEIGHT: f32 = 40.0;
 const LIST_TOP: f32 = PADDING * 2.0 + SEARCH_HEIGHT;
 const ITEM_HEIGHT: f32 = 40.0;
 const ICON_SIZE: f32 = 20.0;
-const PIN_COLUMNS: usize = 4;
-const PIN_TILE_HEIGHT: f32 = 88.0;
+const PIN_COLUMNS: usize = 8;
+const PIN_TILE_HEIGHT: f32 = 84.0;
 const PIN_ICON_SIZE: f32 = 32.0;
 const RECENT_ROW_HEIGHT: f32 = 36.0;
 const SECTION_HEADER: f32 = 26.0;
-const MAX_RECENT_SHOWN: usize = 5;
+const MAX_RECENT_SHOWN: usize = 6;
+const RECENT_COLUMNS: usize = 3;
 const APP_CACHE_MILLIS: u64 = 300_000;
 const CLOSE_GUARD_MILLIS: u64 = 300;
+const FOOTER_HEIGHT: f32 = 56.0;
+const AVATAR_RADIUS: f32 = 15.0;
+const POWER_WIDTH: f32 = 40.0;
 
 const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.22,
@@ -93,6 +97,7 @@ const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
 
 const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
+const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
 const LOCALE: PCWSTR = w!("pl-PL");
 const HINT: &str = "Szukaj aplikacji…";
 const EMPTY_HINT: &str = "Brak wyników";
@@ -276,6 +281,8 @@ struct Slot {
     rect: D2D_RECT_F,
     app: usize,
     tile: bool,
+    /// Secondary line shown on the right ("1h temu", "wczoraj o 18:46").
+    note: Option<String>,
 }
 
 struct IconJob {
@@ -309,6 +316,8 @@ pub struct Launcher {
     accent: Option<ID2D1SolidColorBrush>,
     search_format: IDWriteTextFormat,
     item_format: IDWriteTextFormat,
+    note_format: IDWriteTextFormat,
+    glyph_format: IDWriteTextFormat,
     hint_format: IDWriteTextFormat,
     apps: Vec<AppEntry>,
     apps_loaded: u64,
@@ -323,6 +332,11 @@ pub struct Launcher {
     pins: crate::pins::Pins,
     pinned_indices: Vec<usize>,
     recent_indices: Vec<usize>,
+    /// Relative time label for each entry of `recent_indices`.
+    recent_notes: Vec<String>,
+    user_name: String,
+    user_initials: String,
+    power_hover: bool,
     slots: Vec<Slot>,
     headers: Vec<(f32, &'static str)>,
     tile_format: IDWriteTextFormat,
@@ -334,6 +348,8 @@ impl Launcher {
         let (d2d, dwrite) = crate::gfx::factories()?;
         let search_format = text_format(&dwrite, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let item_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let note_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        let glyph_format = glyph_text_format(&dwrite, 16.0)?;
         let hint_format = text_format(&dwrite, 13.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let tile_format = text_format(&dwrite, 11.5, DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let section_format = text_format(&dwrite, 10.5, DWRITE_TEXT_ALIGNMENT_LEADING)?;
@@ -354,6 +370,8 @@ impl Launcher {
             accent: None,
             search_format,
             item_format,
+            note_format,
+            glyph_format,
             hint_format,
             apps: Vec::new(),
             apps_loaded: 0,
@@ -368,6 +386,10 @@ impl Launcher {
             pins: crate::pins::Pins::default(),
             pinned_indices: Vec::new(),
             recent_indices: Vec::new(),
+            recent_notes: Vec::new(),
+            user_name: user_name(),
+            user_initials: initials(&user_name()),
+            power_hover: false,
             slots: Vec::new(),
             headers: Vec::new(),
             tile_format,
@@ -478,14 +500,17 @@ impl Launcher {
         }
 
         self.recent_indices.clear();
+        self.recent_notes.clear();
         for entry in &recent {
             if self.pins.is_pinned(&entry.path) {
                 continue;
             }
             let index = self.ensure_entry(&entry.name, &entry.path);
             self.recent_indices.push(index);
+            self.recent_notes.push(relative_time(entry.last_used));
         }
         self.recent_indices.truncate(MAX_RECENT_SHOWN);
+        self.recent_notes.truncate(MAX_RECENT_SHOWN);
     }
 
     /// Lays out the idle (`query` empty) view: pinned tiles, then recent rows.
@@ -519,6 +544,7 @@ impl Launcher {
                     },
                     app: *app,
                     tile: true,
+                    note: None,
                 });
             }
             y += pinned.len().div_ceil(PIN_COLUMNS) as f32 * PIN_TILE_HEIGHT;
@@ -526,24 +552,33 @@ impl Launcher {
         self.pinned_indices = pinned;
 
         let recent = std::mem::take(&mut self.recent_indices);
+        let notes = std::mem::take(&mut self.recent_notes);
         if !recent.is_empty() {
             self.headers.push((y, RECENT_LABEL));
             y += SECTION_HEADER;
+            let column_width = (width - PADDING * 2.0) / RECENT_COLUMNS as f32;
             for (index, app) in recent.iter().enumerate() {
-                let top = y + index as f32 * RECENT_ROW_HEIGHT;
+                let row = index / RECENT_COLUMNS;
+                let column = index % RECENT_COLUMNS;
+                let left = PADDING + column as f32 * column_width;
+                let top = y + row as f32 * RECENT_ROW_HEIGHT;
                 self.slots.push(Slot {
                     rect: D2D_RECT_F {
-                        left: PADDING,
+                        left: left + 2.0,
                         top,
-                        right: width - PADDING,
+                        right: left + column_width - 2.0,
                         bottom: top + RECENT_ROW_HEIGHT - 2.0,
                     },
                     app: *app,
                     tile: false,
+                    note: notes.get(index).cloned(),
                 });
             }
+            y += recent.len().div_ceil(RECENT_COLUMNS) as f32 * RECENT_ROW_HEIGHT;
+            let _ = y;
         }
         self.recent_indices = recent;
+        self.recent_notes = notes;
 
         if self.selection >= self.slots.len() {
             self.selection = self.slots.len().saturating_sub(1);
@@ -893,9 +928,165 @@ impl Launcher {
         } else {
             self.draw_results(&target, size, &mut jobs);
         }
+        self.draw_footer(&target, size);
         self.draw_icon_jobs(jobs);
 
         let _ = target.EndDraw(None, None);
+    }
+
+    fn power_rect(&self, size: D2D_SIZE_F) -> D2D_RECT_F {
+        let top = size.height - FOOTER_HEIGHT;
+        let right = size.width - PADDING;
+        D2D_RECT_F {
+            left: right - POWER_WIDTH,
+            top: top + 8.0,
+            right,
+            bottom: top + FOOTER_HEIGHT - 8.0,
+        }
+    }
+
+    /// Footer with the account avatar, the user name and the power button,
+    /// like the bottom bar of the Windows 11 Start menu.
+    fn draw_footer(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        let top = size.height - FOOTER_HEIGHT;
+        if top <= 0.0 {
+            return;
+        }
+        unsafe {
+            if let Some(border) = &self.border {
+                let line = D2D_RECT_F {
+                    left: PADDING,
+                    top,
+                    right: size.width - PADDING,
+                    bottom: top + 1.0,
+                };
+                target.FillRectangle(&line, border);
+            }
+            let centre_y = top + FOOTER_HEIGHT * 0.5;
+            let centre_x = PADDING + 10.0 + AVATAR_RADIUS;
+            if let Some(accent) = &self.accent {
+                // A rounded rectangle with equal radii is a circle.
+                let circle = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: centre_x - AVATAR_RADIUS,
+                        top: centre_y - AVATAR_RADIUS,
+                        right: centre_x + AVATAR_RADIUS,
+                        bottom: centre_y + AVATAR_RADIUS,
+                    },
+                    radiusX: AVATAR_RADIUS,
+                    radiusY: AVATAR_RADIUS,
+                };
+                target.FillRoundedRectangle(&circle, accent);
+            }
+            let initials: Vec<u16> = self.user_initials.encode_utf16().collect();
+            if let Some(brush) = &self.text {
+                target.DrawText(
+                    &initials,
+                    &self.tile_format,
+                    &D2D_RECT_F {
+                        left: centre_x - AVATAR_RADIUS,
+                        top: centre_y - AVATAR_RADIUS,
+                        right: centre_x + AVATAR_RADIUS,
+                        bottom: centre_y + AVATAR_RADIUS,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            let name: Vec<u16> = self.user_name.encode_utf16().collect();
+            if let Some(brush) = &self.text {
+                target.DrawText(
+                    &name,
+                    &self.item_format,
+                    &D2D_RECT_F {
+                        left: centre_x + AVATAR_RADIUS + 12.0,
+                        top,
+                        right: size.width - POWER_WIDTH - PADDING * 2.0,
+                        bottom: top + FOOTER_HEIGHT,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            let power = self.power_rect(size);
+            if self.power_hover
+                && let Some(hover) = &self.hover
+            {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: power,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                target.FillRoundedRectangle(&rounded, hover);
+            }
+            let glyph: Vec<u16> = "\u{E7E8}".encode_utf16().collect();
+            let brush = if self.power_hover {
+                self.text.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            if let Some(brush) = brush {
+                target.DrawText(
+                    &glyph,
+                    &self.glyph_format,
+                    &power,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    /// Uśpij / Restart / Zamknij / Wyloguj, the menu behind the power button.
+    fn show_power_menu(&mut self) {
+        let items = vec![
+            crate::menu::Item::new("Uśpij"),
+            crate::menu::Item::new("Restart"),
+            crate::menu::Item::new("Zamknij"),
+            crate::menu::Item::new("Wyloguj się").with_separator_first(true),
+        ];
+        let callback = Box::new(|chosen: usize| unsafe {
+            let command: Option<&str> = match chosen {
+                0 => None,
+                1 => Some("shutdown /r /t 0"),
+                2 => Some("shutdown /s /t 0"),
+                3 => Some("shutdown /l"),
+                _ => return,
+            };
+            match command {
+                Some(command) => {
+                    use windows::Win32::UI::Shell::ShellExecuteW;
+                    use windows::core::{PCWSTR, w};
+                    let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        w!("cmd.exe"),
+                        PCWSTR(wide.as_ptr()),
+                        PCWSTR::null(),
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+                None => {
+                    let _ = windows::Win32::System::Power::SetSuspendState(0, 0, 0);
+                }
+            }
+        });
+        let mut cursor = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+        let dpi = unsafe { crate::gfx::dpi_at(cursor).max(96.0) as u32 };
+        let anchor = RECT {
+            left: cursor.x,
+            top: cursor.y,
+            right: cursor.x + 1,
+            bottom: cursor.y + 1,
+        };
+        unsafe { crate::menu::show(anchor, dpi, items, callback) };
     }
 
     fn draw_sections(
@@ -926,6 +1117,10 @@ impl Launcher {
 
             let slots = std::mem::take(&mut self.slots);
             for (index, slot) in slots.iter().enumerate() {
+                // The footer owns the bottom strip, never paint entries behind it.
+                if slot.rect.bottom > size.height - FOOTER_HEIGHT {
+                    continue;
+                }
                 let selected = index == self.selection;
                 let hovered = self.hovered == Some(index);
                 if selected || hovered {
@@ -975,7 +1170,7 @@ impl Launcher {
                         let layout = D2D_RECT_F {
                             left: slot.rect.left + 48.0,
                             top: slot.rect.top,
-                            right: slot.rect.right - 10.0,
+                            right: slot.rect.right - 104.0,
                             bottom: slot.rect.bottom,
                         };
                         target.PushAxisAlignedClip(&slot.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -983,6 +1178,24 @@ impl Launcher {
                             &app.name_wide,
                             &self.item_format,
                             &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        target.PopAxisAlignedClip();
+                    }
+                    if let (Some(note), Some(brush)) = (slot.note.as_ref(), &self.muted) {
+                        let units: Vec<u16> = note.encode_utf16().collect();
+                        target.PushAxisAlignedClip(&slot.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        target.DrawText(
+                            &units,
+                            &self.note_format,
+                            &D2D_RECT_F {
+                                left: slot.rect.right - 100.0,
+                                top: slot.rect.top,
+                                right: slot.rect.right - 10.0,
+                                bottom: slot.rect.bottom,
+                            },
                             brush,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                             DWRITE_MEASURING_MODE_NATURAL,
@@ -1198,6 +1411,61 @@ unsafe fn icon_from_bitmap(bitmap: HBITMAP) -> Option<HICON> {
     icon
 }
 
+fn contains_rect(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+/// Account name shown in the Start footer.
+fn user_name() -> String {
+    std::env::var("USERNAME").unwrap_or_else(|_| "Użytkownik".to_string())
+}
+
+/// One or two letters for the avatar circle.
+fn initials(name: &str) -> String {
+    let mut letters: Vec<char> = Vec::new();
+    for word in name
+        .split([' ', '.', '-', '_'])
+        .filter(|word| !word.is_empty())
+    {
+        if let Some(first) = word.chars().next() {
+            letters.push(first.to_uppercase().next().unwrap_or(first));
+        }
+        if letters.len() == 2 {
+            break;
+        }
+    }
+    if letters.is_empty() {
+        letters.push('R');
+    }
+    letters.into_iter().collect()
+}
+
+/// Relative time the way the Start menu's "Recent" list shows it.
+fn relative_time(last_used: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if last_used == 0 || last_used > now {
+        return String::new();
+    }
+    let elapsed = now - last_used;
+    match elapsed {
+        0..=90 => "teraz".to_string(),
+        91..=3_600 => format!("{} min temu", elapsed / 60),
+        3_601..=21_600 => format!("{} godz. temu", elapsed / 3_600),
+        21_601..=86_400 => "dziś".to_string(),
+        86_401..=172_800 => "wczoraj".to_string(),
+        _ => {
+            let days_back = (elapsed / 86_400) as i64;
+            let today = crate::calendar::today();
+            let days = crate::calendar::days_from_civil(today.0, today.1, today.2) - days_back;
+            let (year, month, day) = crate::calendar::civil_from_days(days);
+            format!("{day:02}.{month:02}.{year}")
+        }
+    }
+}
+
 fn load_apps() -> Vec<AppEntry> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -1335,6 +1603,18 @@ fn walk(dir: &Path, depth: u32, entries: &mut Vec<AppEntry>, seen: &mut HashSet<
 fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+unsafe fn glyph_text_format(
+    factory: &IDWriteFactory,
+    size: f32,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let format = create_format(factory, FONT_GLYPHS, size)
+        .or_else(|_| create_format(factory, FONT_FALLBACK, size))?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(format)
 }
 
 unsafe fn text_format(
@@ -1522,6 +1802,14 @@ pub unsafe extern "system" fn wndproc(
                     launcher.hovered = hovered;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                let size = launcher.last_size;
+                let power_hover = size.width > 0.0
+                    && contains_rect(launcher.power_rect(size), x, y)
+                    && hovered.is_none();
+                if power_hover != launcher.power_hover {
+                    launcher.power_hover = power_hover;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 if !launcher.tracking_mouse {
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1548,7 +1836,10 @@ pub unsafe extern "system" fn wndproc(
         WM_LBUTTONUP => {
             if let Some(launcher) = state(hwnd) {
                 let (x, y) = launcher.mouse_dips(lparam);
-                if let Some(position) = launcher.item_at(x, y) {
+                let size = launcher.last_size;
+                if size.width > 0.0 && contains_rect(launcher.power_rect(size), x, y) {
+                    launcher.show_power_menu();
+                } else if let Some(position) = launcher.item_at(x, y) {
                     launcher.selection = position;
                     launcher.launch_selected();
                 }
