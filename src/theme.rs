@@ -15,6 +15,9 @@
 use std::sync::atomic::{AtomicI8, Ordering};
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNSHADOW, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -115,7 +118,27 @@ impl Theme {
         };
         let mut theme = base.with_accent(accent, accent_on_taskbar);
         theme.high_contrast = high_contrast;
+        if high_contrast {
+            theme = theme.high_contrast_override();
+        }
         theme
+    }
+
+    /// Replaces the palette with the system high contrast colours.
+    fn high_contrast_override(mut self) -> Self {
+        let window = system_color(COLOR_WINDOW);
+        let text = system_color(COLOR_WINDOWTEXT);
+        let highlight = system_color(COLOR_HIGHLIGHT);
+        self.background = window;
+        self.border = system_color(COLOR_BTNSHADOW);
+        self.hover = highlight;
+        self.active = highlight;
+        self.text = text;
+        self.muted = text;
+        self.accent = highlight;
+        self.on_accent = system_color(COLOR_HIGHLIGHTTEXT);
+        self.dark = false;
+        self
     }
 
     /// Applies the `--theme=` override on top of detected settings.
@@ -147,10 +170,16 @@ fn color_dword(color: D2D1_COLOR_F) -> u32 {
 }
 
 fn darken(color: D2D1_COLOR_F, factor: f32) -> D2D1_COLOR_F {
+    rgb(color.r * factor, color.g * factor, color.b * factor)
+}
+
+/// System colour as a Direct2D colour (`GetSysColor` returns 0x00BBGGRR).
+fn system_color(index: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> D2D1_COLOR_F {
+    let value = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(index) };
     rgb(
-        color.r * factor,
-        color.g * factor,
-        color.b * factor,
+        (value & 0xFF) as f32 / 255.0,
+        ((value >> 8) & 0xFF) as f32 / 255.0,
+        ((value >> 16) & 0xFF) as f32 / 255.0,
     )
 }
 
@@ -263,6 +292,14 @@ mod tests {
         // Text must contrast with the background in both palettes.
         assert!((dark.text.r - dark.background.r).abs() > 0.5);
         assert!((light.text.r - light.background.r).abs() > 0.5);
+    }
+
+    #[test]
+    fn high_contrast_uses_system_colours() {
+        let theme = Theme::dark_palette().high_contrast_override();
+        // System colours are pure black/white-ish, never the dark palette.
+        assert_ne!(theme.background, Theme::dark_palette().background);
+        assert!(!theme.high_contrast, "flaga ustawiana przez detect()");
     }
 
     #[test]

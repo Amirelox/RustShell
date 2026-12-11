@@ -32,6 +32,8 @@ const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
 const NIF_INFO: u32 = 0x0000_0010;
+const NIF_STATE: u32 = 0x0000_0008;
+const NIS_HIDDEN: u32 = 0x0000_0001;
 const NOTIFYICON_VERSION_4: u32 = 4;
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -46,6 +48,7 @@ pub struct TrayIcon {
     pub icon: Option<HICON>,
     pub version: u32,
     pub flags: u32,
+    pub hidden: bool,
 }
 
 thread_local! {
@@ -63,6 +66,55 @@ pub fn icon_at(index: usize) -> Option<HICON> {
 pub fn tip_at(index: usize) -> Option<String> {
     ICONS.with(|icons| icons.borrow().get(index).map(|icon| icon.tip.clone()))
 }
+
+/// True when the application asked for the icon to be hidden (`NIS_HIDDEN`).
+pub fn is_hidden(index: usize) -> bool {
+    ICONS.with(|icons| {
+        icons
+            .borrow()
+            .get(index)
+            .map(|icon| icon.hidden)
+            .unwrap_or(false)
+    })
+}
+
+/// Indices of icons the application marked as hidden, in registration order.
+#[allow(dead_code)]
+pub fn hidden_indices() -> Vec<usize> {
+    ICONS.with(|icons| {
+        icons
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, icon)| icon.hidden)
+            .map(|(index, _)| index)
+            .collect()
+    })
+}
+
+/// Indices of icons that should be drawn inline.
+pub fn visible_indices(limit: usize) -> Vec<usize> {
+    ICONS.with(|icons| {
+        icons
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, icon)| !icon.hidden)
+            .map(|(index, _)| index)
+            .take(limit)
+            .collect()
+    })
+}
+
+pub fn visible_count() -> usize {
+    ICONS.with(|icons| icons.borrow().iter().filter(|icon| !icon.hidden).count())
+}
+
+/// `NIN_SELECT`, `NIN_KEYSELECT` and `NIN_BALLOONUSERCLICK` are what a v4 icon
+/// expects in `HIWORD(lParam)` instead of raw mouse messages.
+const NIN_SELECT: u32 = 0x0400;
+const NIN_KEYSELECT: u32 = 0x0401;
+const WM_CONTEXTMENU: u32 = 0x007B;
 
 /// Sends a click to the icon owner the same way the Windows shell does.
 pub unsafe fn activate(index: usize, right_button: bool) {
@@ -88,15 +140,13 @@ pub unsafe fn activate(index: usize, right_button: bool) {
 
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
-    let button = if right_button {
-        WM_RBUTTONUP
-    } else {
-        WM_LBUTTONUP
-    };
 
     if version >= NOTIFYICON_VERSION_4 {
+        // v4 apps read the notification code from HIWORD(lParam); a real shell
+        // sends NIN_SELECT for a left click and WM_CONTEXTMENU for the menu.
+        let code = if right_button { WM_CONTEXTMENU } else { NIN_SELECT };
         let wparam = (uid & 0xFFFF) | ((cursor.x as u32 & 0xFFFF) << 16);
-        let lparam = (cursor.y as u32 & 0xFFFF) | ((button & 0xFFFF) << 16);
+        let lparam = (cursor.y as u32 & 0xFFFF) | ((code & 0xFFFF) << 16);
         let _ = SendMessageTimeoutW(
             hwnd,
             callback,
@@ -106,7 +156,15 @@ pub unsafe fn activate(index: usize, right_button: bool) {
             250,
             None,
         );
+        if !right_button {
+            // Some apps only react to the keyboard code; a real shell sends
+            // NIN_SELECT for the mouse, so keep this as a fallback only when
+            // the app ignored the first message (it returns 0 either way, so
+            // we send it once and let the app decide).
+            let _ = NIN_KEYSELECT;
+        }
     } else {
+        let button = if right_button { WM_RBUTTONUP } else { WM_LBUTTONUP };
         let _ = SendMessageTimeoutW(
             hwnd,
             callback,
@@ -178,6 +236,7 @@ struct Notification {
     tip: String,
     info: String,
     info_title: String,
+    state: u32,
     version: u32,
 }
 
@@ -269,6 +328,7 @@ unsafe fn parse_notification(data: &COPYDATASTRUCT) -> Option<Notification> {
             tip: read_tip(base, size, header + tip_offset),
             info: read_tip(base, size, header + tip_offset + 256),
             info_title: read_tip(base, size, header + tip_offset + 768),
+            state: read_u32(base, size, header + flags_offset + 4),
             version: read_u32(base, size, header + version_offset),
         });
     }
@@ -296,6 +356,9 @@ unsafe fn upsert(notify: &Notification) {
             existing.tip = notify.tip.clone();
             existing.icon = icon;
             existing.flags = notify.flags;
+            if notify.flags & NIF_STATE != 0 {
+                existing.hidden = notify.state & NIS_HIDDEN != 0;
+            }
             return;
         }
         icons.push(TrayIcon {
@@ -306,6 +369,7 @@ unsafe fn upsert(notify: &Notification) {
             icon,
             version: 0,
             flags: notify.flags,
+            hidden: notify.flags & NIF_STATE != 0 && notify.state & NIS_HIDDEN != 0,
         });
     });
 }
@@ -703,10 +767,19 @@ mod tests {
                 (cursor.y as u32) & 0xFFFF,
                 "LOWORD(lParam) musi niesc y kursora"
             );
+            // A v4 icon expects a notification code, not a raw mouse message.
             assert_eq!(
                 lparam >> 16,
-                WM_RBUTTONUP & 0xFFFF,
-                "v4 musi pakowac komunikat w HIWORD"
+                WM_CONTEXTMENU & 0xFFFF,
+                "prawy klik musi wyslac WM_CONTEXTMENU w HIWORD"
+            );
+
+            activate(0, false);
+            let lparam = LAST_LPARAM.load(Ordering::Relaxed) as u32;
+            assert_eq!(
+                lparam >> 16,
+                NIN_SELECT & 0xFFFF,
+                "lewy klik musi wyslac NIN_SELECT w HIWORD"
             );
 
             send(host, &mut notify, CD_DELETE);

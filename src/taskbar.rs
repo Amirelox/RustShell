@@ -25,8 +25,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_APPS, VK_CONTROL, VK_ESCAPE, VK_F10, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
@@ -38,6 +38,7 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 const BASE_HEIGHT_DIPS: f32 = 48.0;
 const TIMER_ID: usize = 1;
 const PREVIEW_TIMER: usize = 2;
+const AUTOHIDE_TIMER: usize = 3;
 const PREVIEW_DELAY_MS: u32 = 300;
 const START_WIDTH: f32 = crate::tokens::START_WIDTH;
 const BUTTON_WIDTH: f32 = crate::tokens::APP_BUTTON_WIDTH;
@@ -73,6 +74,7 @@ thread_local! {
         edge: ABE_BOTTOM,
         reserve_space: true,
         height_dips: BASE_HEIGHT_DIPS,
+        auto_hide: false,
     }) };
     static POSITIONING: Cell<bool> = const { Cell::new(false) };
 }
@@ -82,6 +84,7 @@ pub struct Config {
     pub edge: u32,
     pub reserve_space: bool,
     pub height_dips: f32,
+    pub auto_hide: bool,
 }
 
 impl Default for Config {
@@ -90,6 +93,7 @@ impl Default for Config {
             edge: ABE_BOTTOM,
             reserve_space: true,
             height_dips: BASE_HEIGHT_DIPS,
+            auto_hide: false,
         }
     }
 }
@@ -101,6 +105,7 @@ impl Config {
             match arg.as_str() {
                 "--top" => config.edge = ABE_TOP,
                 "--overlay" => config.reserve_space = false,
+                "--auto-hide" => config.auto_hide = true,
                 _ => {
                     if let Some(value) = arg.strip_prefix("--height=") {
                         if let Ok(height) = value.parse::<f32>() {
@@ -226,6 +231,7 @@ pub struct Taskbar {
     quicksettings_rect: D2D_RECT_F,
     taskview_rect: D2D_RECT_F,
     visible_tray: usize,
+    tray_slots: Vec<usize>,
     foreground: HWND,
     dpi_hint: f32,
     hovered: Option<Hit>,
@@ -237,6 +243,9 @@ pub struct Taskbar {
     hover_started: Option<(usize, u64)>,
     dragging: Option<usize>,
     drag_target: Option<usize>,
+    focused: Option<usize>,
+    autohide: bool,
+    hidden: bool,
 }
 
 impl Taskbar {
@@ -290,6 +299,7 @@ impl Taskbar {
             quicksettings_rect: D2D_RECT_F::default(),
             taskview_rect: D2D_RECT_F::default(),
             visible_tray: 0,
+            tray_slots: Vec::new(),
             foreground: HWND::default(),
             dpi_hint: 0.0,
             hovered: None,
@@ -300,6 +310,9 @@ impl Taskbar {
             hover_started: None,
             dragging: None,
             drag_target: None,
+            focused: None,
+            autohide: config.auto_hide,
+            hidden: false,
         })
     }
 
@@ -316,6 +329,9 @@ impl Taskbar {
         self.position();
         self.refresh_windows();
         self.timer = SetTimer(Some(self.hwnd), TIMER_ID, 1000, None);
+        if self.autohide {
+            let _ = SetTimer(Some(self.hwnd), AUTOHIDE_TIMER, 120, None);
+        }
         let _ = InvalidateRect(Some(self.hwnd), None, false);
     }
 
@@ -630,7 +646,7 @@ impl Taskbar {
                 self.hovered = None;
             }
         }
-        if self.hovered == Some(Hit::TrayOverflow) && crate::tray::count() <= MAX_TRAY_VISIBLE {
+        if self.hovered == Some(Hit::TrayOverflow) && crate::tray::visible_count() <= MAX_TRAY_VISIBLE {
             self.hovered = None;
         }
 
@@ -654,8 +670,9 @@ impl Taskbar {
             right: size.width - crate::tokens::RIGHT_MARGIN,
             bottom,
         };
-        let total = crate::tray::count();
-        self.visible_tray = total.min(MAX_TRAY_VISIBLE);
+        let total = crate::tray::visible_count();
+        self.tray_slots = crate::tray::visible_indices(MAX_TRAY_VISIBLE);
+        self.visible_tray = self.tray_slots.len();
         let overflow = total > MAX_TRAY_VISIBLE;
         let mut tray_width = self.visible_tray as f32 * TRAY_SLOT;
         if overflow {
@@ -837,6 +854,7 @@ impl Taskbar {
             self.hovered == Some(Hit::TaskView) || crate::taskview::is_open(),
         );
         self.draw_icons();
+        self.draw_focus(&target);
 
         if let Some(muted) = &self.muted {
             if self.hovered == Some(Hit::Clock) || crate::calendar::is_open() {
@@ -1014,14 +1032,13 @@ impl Taskbar {
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
 
-        let count = self.visible_tray.min(crate::tray::count());
         let icons_left = self.tray_icon_left();
-        for index in 0..count {
-            let Some(icon) = crate::tray::icon_at(index) else {
+        for (slot, index) in self.tray_slots.iter().enumerate() {
+            let Some(icon) = crate::tray::icon_at(*index) else {
                 continue;
             };
             let pixels = (TRAY_ICON * scale).round().max(1.0) as i32;
-            let slot_left = icons_left + index as f32 * TRAY_SLOT;
+            let slot_left = icons_left + slot as f32 * TRAY_SLOT;
             let x = ((slot_left + (TRAY_SLOT - TRAY_ICON) * 0.5) * scale).round() as i32;
             let center_y = (self.tray_rect.top + self.tray_rect.bottom) * 0.5;
             let y = ((center_y - TRAY_ICON * 0.5) * scale).round() as i32;
@@ -1259,9 +1276,9 @@ impl Taskbar {
             return Some(Hit::TaskView);
         }
         if self.tray_rect.right > self.tray_rect.left && contains(self.tray_rect, x, y) {
-            let index = ((x - self.tray_icon_left()) / TRAY_SLOT) as usize;
-            if index < self.visible_tray {
-                return Some(Hit::Tray(index));
+            let slot = ((x - self.tray_icon_left()) / TRAY_SLOT) as usize;
+            if let Some(index) = self.tray_slots.get(slot) {
+                return Some(Hit::Tray(*index));
             }
         }
         None
@@ -1293,15 +1310,24 @@ impl Taskbar {
             return;
         }
 
+        // Overflow lists everything, including icons the app marked hidden.
         let mut items = Vec::new();
+        let mut actions: Vec<usize> = Vec::new();
         for index in 0..count {
+            let hidden = crate::tray::is_hidden(index);
             let label = crate::tray::tip_at(index)
                 .filter(|tip| !tip.is_empty())
                 .unwrap_or_else(|| format!("Ikona {}", index + 1));
+            let label = if hidden {
+                format!("(ukryta) {label}")
+            } else {
+                label
+            };
             match crate::tray::icon_at(index) {
                 Some(icon) => items.push(crate::menu::Item::with_icon(label, icon)),
                 None => items.push(crate::menu::Item::new(label)),
             }
+            actions.push(index);
         }
 
         let anchor = self.screen_rect(self.overflow_rect);
@@ -1312,8 +1338,10 @@ impl Taskbar {
             })
         }
         .max(96.0) as u32;
-        let callback = Box::new(|chosen: usize| unsafe {
-            crate::tray::activate(chosen, false);
+        let callback = Box::new(move |chosen: usize| unsafe {
+            if let Some(index) = actions.get(chosen) {
+                crate::tray::activate(*index, false);
+            }
         });
         unsafe {
             crate::menu::show(anchor, dpi, items, callback);
@@ -1352,6 +1380,17 @@ impl Taskbar {
             actions.push(GroupAction::None);
         }
 
+        // Recent documents (jump list "Ostatnie").
+        let mut recent_count = 0;
+        if let Some(exe) = crate::jumplist::exe_name(&group.key) {
+            for recent in crate::jumplist::recent_documents(&exe, 6) {
+                let label = truncate(&recent.name, 44);
+                items.push(crate::menu::Item::new(label).with_separator_first(recent_count == 0));
+                actions.push(GroupAction::Open(recent.path));
+                recent_count += 1;
+            }
+        }
+
         items.push(crate::menu::Item::new("Minimalizuj wszystko").with_separator());
         actions.push(GroupAction::MinimizeAll);
         items.push(crate::menu::Item::new("Przywróć wszystko"));
@@ -1367,7 +1406,7 @@ impl Taskbar {
         let targets: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
         let callback = Box::new(move |chosen: usize| {
             if let Some(action) = actions.get(chosen) {
-                unsafe { run_group_action(*action, &targets) };
+                unsafe { run_group_action(action.clone(), &targets) };
             }
         });
         unsafe {
@@ -1527,12 +1566,165 @@ impl Taskbar {
         self.drag_target = None;
     }
 
+    /// Slides the bar out of the screen edge (auto-hide) or back in.
+    unsafe fn set_hidden(&mut self, hidden: bool) {
+        if !self.autohide || self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        let mut rect = RECT::default();
+        if GetWindowRect(self.hwnd, &mut rect).is_err() {
+            return;
+        }
+        let height = rect.bottom - rect.top;
+        let peek = (2.0 * GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0) as i32;
+        let mut target = rect;
+        match self.config.edge {
+            ABE_TOP => {
+                target.top = if hidden { -height + peek } else { 0 };
+                target.bottom = target.top + height;
+            }
+            _ => {
+                target.top = if hidden {
+                    rect.bottom - peek
+                } else {
+                    rect.top
+                };
+                target.bottom = target.top + height;
+            }
+        }
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(HWND_TOPMOST),
+            target.left,
+            target.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
+    /// Restores the bar when the cursor touches the screen edge.
+    unsafe fn autohide_tick(&mut self) {
+        if !self.autohide {
+            return;
+        }
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(self.hwnd, &mut rect).is_err() {
+            return;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(self.monitor, &mut info).as_bool() {
+            return;
+        }
+        let edge = if self.config.edge == ABE_TOP {
+            info.rcMonitor.top
+        } else {
+            info.rcMonitor.bottom
+        };
+        let near_edge = match self.config.edge {
+            ABE_TOP => point.y <= edge + 2,
+            _ => point.y >= edge - 2,
+        };
+        let inside_monitor =
+            point.x >= info.rcMonitor.left && point.x < info.rcMonitor.right;
+
+        if self.hidden && near_edge && inside_monitor {
+            self.set_hidden(false);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        } else if !self.hidden && !inside_bar(rect, point) && !crate::previews::contains_pointer() {
+            self.set_hidden(true);
+        }
+    }
+
     fn refresh_clock(&mut self) -> bool {        let clock = current_clock();
         let date = current_date();
         let changed = clock != self.last_clock || date != self.last_date;
         self.last_clock = clock;
         self.last_date = date;
         changed
+    }
+
+    /// Keyboard navigation: `Left`/`Right` walk the items, `Enter` activates,
+    /// `Escape` leaves navigation mode.
+    unsafe fn handle_key(&mut self, key: u16) -> bool {
+    let items = self.groups.len() + 4; // groups + tray + notifications + quick settings + task view
+    match key {
+        k if k == VK_ESCAPE.0 => {
+            let had_focus = self.focused.is_some();
+            self.focused = None;
+            let _ = SetFocus(None);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            had_focus
+        }
+        k if k == VK_LEFT.0 => {
+            self.focused = Some(match self.focused {
+                Some(0) | None => items - 1,
+                Some(index) => index - 1,
+            });
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            true
+        }
+        k if k == VK_RIGHT.0 => {
+            self.focused = Some(match self.focused {
+                Some(index) if index + 1 < items => index + 1,
+                _ => 0,
+            });
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            true
+        }
+        k if k == VK_RETURN.0 || k == VK_SPACE.0 => {
+            match self.focused {
+                Some(index) if index < self.groups.len() => self.activate_group(index),
+                _ => {}
+            }
+            true
+        }
+        k if k == VK_APPS.0 || (k == VK_F10.0 && GetKeyState(VK_SHIFT.0 as i32) < 0) => {
+            if let Some(Hit::Group(index)) = self.hovered {
+                self.show_group_menu(index);
+            }
+            true
+        }
+        _ => false,
+    }
+    }
+
+    fn draw_focus(&self, target: &ID2D1HwndRenderTarget) {
+    let Some(index) = self.focused else {
+        return;
+    };
+    let Some(brush) = &self.accent else {
+        return;
+    };
+    let rect = if index < self.groups.len() {
+        self.groups[index].rect
+    } else {
+        self.tray_rect
+    };
+    if rect.right <= rect.left {
+        return;
+    }
+    unsafe {
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + 1.0,
+                top: rect.top + 2.0,
+                right: rect.right - 1.0,
+                bottom: rect.bottom - 2.0,
+            },
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        target.DrawRoundedRectangle(&rounded, brush, 1.5, None);
+    }
     }
 }
 
@@ -1581,6 +1773,10 @@ impl Drop for PositionGuard {
 
 fn contains(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn inside_bar(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
 
 unsafe fn close_all_bars() {
@@ -1873,9 +2069,10 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum GroupAction {
     None,
+    Open(String),
     Activate(HWND),
     MinimizeAll,
     RestoreAll,
@@ -1885,6 +2082,9 @@ enum GroupAction {
 unsafe fn run_group_action(action: GroupAction, targets: &[HWND]) {
     match action {
         GroupAction::None => {}
+        GroupAction::Open(path) => {
+            crate::jumplist::open(&path);
+        }
         GroupAction::Activate(hwnd) => activate_window(hwnd),
         GroupAction::MinimizeAll => {
             for target in targets {
@@ -1945,6 +2145,50 @@ pub unsafe fn open_notifications() {
 fn existing_bar() -> Option<HWND> {
     let target = BARS.with(|bars| bars.borrow().first().map(|(hwnd, _)| *hwnd));
     target.map(|handle| HWND(handle as *mut _))
+}
+
+/// Moves the keyboard focus to the first bar and enters navigation mode.
+pub unsafe fn focus_bar(tray: bool) {
+    let Some(hwnd) = existing_bar() else {
+        return;
+    };
+    let Some(taskbar) = state(hwnd) else {
+        return;
+    };
+    taskbar.hidden = false;
+    taskbar.position();
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SwitchToThisWindow(hwnd, true);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(Some(hwnd));
+    taskbar.focused = Some(if tray {
+        taskbar.groups.len()
+    } else {
+        0
+    });
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    crate::trace::line(&format!("keyboard: focus bar tray={tray}"));
+}
+
+/// Activates the nth group as `Win+1..9` would.
+pub unsafe fn activate_pinned(index: usize) {
+    for hwnd in bar_handles() {
+        if let Some(taskbar) = state(hwnd) {
+            if index < taskbar.groups.len() {
+                taskbar.activate_group(index);
+            }
+            return;
+        }
+    }
+}
+
+fn bar_handles() -> Vec<HWND> {
+    BARS.with(|bars| {
+        bars.borrow()
+            .iter()
+            .map(|(hwnd, _)| HWND(*hwnd as *mut _))
+            .collect()
+    })
 }
 
 /// Repaints every bar without re-enumerating windows.
@@ -2135,6 +2379,10 @@ pub unsafe extern "system" fn wndproc(
                 if let Some(taskbar) = state(hwnd) {
                     taskbar.fire_preview();
                 }
+            } else if wparam.0 == AUTOHIDE_TIMER {
+                if let Some(taskbar) = state(hwnd) {
+                    taskbar.autohide_tick();
+                }
             }
             LRESULT(0)
         }
@@ -2287,7 +2535,52 @@ pub unsafe extern "system" fn wndproc(
                 }
             }
             LRESULT(0)
-        }        WM_SIZE => {
+        }        WM_KEYDOWN => {
+            if let Some(taskbar) = state(hwnd) {
+                if taskbar.handle_key(wparam.0 as u16) {
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        // Touch and pen arrive as pointer messages; treat them as a click.
+        WM_POINTERDOWN => {
+            if let Some(taskbar) = state(hwnd) {
+                let x = (wparam.0 & 0xFFFF) as f32;
+                let y = ((wparam.0 >> 16) & 0xFFFF) as f32;
+                let (dip_x, dip_y) = taskbar.mouse_dips(LPARAM(((y as i32) << 16 | (x as i32 & 0xFFFF)) as isize));
+                if let Some(Hit::Group(index)) = taskbar.hit_test(dip_x, dip_y) {
+                    taskbar.activate_group(index);
+                } else if taskbar.hit_test(dip_x, dip_y) == Some(Hit::Start) {
+                    let mut bar = RECT::default();
+                    if GetWindowRect(hwnd, &mut bar).is_ok() {
+                        crate::launcher::toggle(crate::launcher::Anchor {
+                            bar,
+                            edge: taskbar.config.edge,
+                            dpi: GetDpiForWindow(hwnd),
+                        });
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            if let Some(taskbar) = state(hwnd) {
+                if taskbar.focused.is_none() {
+                    taskbar.focused = Some(0);
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if let Some(taskbar) = state(hwnd) {
+                taskbar.focused = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }

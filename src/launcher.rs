@@ -169,6 +169,7 @@ pub unsafe fn toggle(anchor: Anchor) {
     }
 
     let _ = ShowWindow(hwnd, SW_SHOW);
+    crate::anim::fade_in(hwnd);
     SwitchToThisWindow(hwnd, true);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
@@ -1379,6 +1380,9 @@ pub unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::anim::handle(hwnd, message, wparam) {
+        return LRESULT(0);
+    }
     match message {
         WM_CREATE => match Launcher::new(hwnd) {
             Ok(launcher) => {

@@ -4,6 +4,9 @@ mod audio;
 mod calendar;
 mod gfx;
 mod icons;
+mod anim;
+mod jumplist;
+mod keyboard;
 mod launcher;
 mod menu;
 mod notify;
@@ -142,6 +145,7 @@ fn main() -> windows::core::Result<()> {
         )?;
         taskbar::set_host(host);
         let _ = osd::install_hotkeys();
+        let _ = keyboard::install();
         if wallpaper_broken {
             notify::push("Tapeta nie istnieje", &wallpaper::describe(&wallpaper));
         }

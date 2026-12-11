@@ -40,7 +40,7 @@ const KNOB_RADIUS: f32 = 9.0;
 const TILE_HEIGHT: f32 = 62.0;
 const TILE_GAP: f32 = 8.0;
 const TILES_TOP: f32 = PADDING + SLIDER_ROW * 2.0 + 6.0;
-const HEIGHT: f32 = TILES_TOP + TILE_HEIGHT * 2.0 + TILE_GAP + PADDING;
+const HEIGHT: f32 = TILES_TOP + TILE_HEIGHT + TILE_GAP + PADDING;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 
 const BG: D2D1_COLOR_F = D2D1_COLOR_F {
@@ -103,16 +103,20 @@ const GLYPH_BRIGHTNESS: &str = "\u{E706}";
 const GLYPH_SETTINGS: &str = "\u{E713}";
 const GLYPH_WIFI: &str = "\u{E701}";
 const GLYPH_BLUETOOTH: &str = "\u{E702}";
+const GLYPH_AIRPLANE: &str = "\u{E709}";
+const GLYPH_BATTERY: &str = "\u{E83F}";
 
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 
-const TILES: [(&str, &str, &str); 4] = [
+const TILES: [(&str, &str, &str); 6] = [
     ("Wycisz", GLYPH_VOLUME, ""),
     ("Wi-Fi", GLYPH_WIFI, "ms-settings:network-wifi"),
     ("Bluetooth", GLYPH_BLUETOOTH, "ms-settings:bluetooth"),
+    ("Samolot", GLYPH_AIRPLANE, "ms-settings:network-airplanemode"),
+    ("Bateria", GLYPH_BATTERY, "ms-settings:batterysaver"),
     ("Ustawienia", GLYPH_SETTINGS, "ms-settings:"),
 ];
 
@@ -307,7 +311,7 @@ impl QuickSettings {
     }
 
     fn tile_rect(&self, size: D2D_SIZE_F, index: usize) -> D2D_RECT_F {
-        let columns = 4usize;
+        let columns = 6usize;
         let gap = TILE_GAP;
         let width = (size.width - PADDING * 2.0 - gap * (columns - 1) as f32) / columns as f32;
         let column = index % columns;
@@ -594,6 +598,7 @@ pub unsafe fn toggle(anchor: RECT, edge: u32, dpi: u32) {
     }
 
     let _ = ShowWindow(hwnd, SW_SHOW);
+    crate::anim::fade_in(hwnd);
     SwitchToThisWindow(hwnd, true);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
@@ -669,6 +674,9 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::anim::handle(hwnd, message, wparam) {
+        return LRESULT(0);
+    }
     match message {
         WM_CREATE => match QuickSettings::new(hwnd) {
             Ok(state_value) => {

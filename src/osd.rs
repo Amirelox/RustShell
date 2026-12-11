@@ -386,8 +386,10 @@ unsafe fn reveal(kind: Kind, percent: u32) {
 }
 
 unsafe fn place(hwnd: HWND) {
-    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-    let scale = dpi / 96.0;
+    // Follows the cursor: use the target monitor's DPI, not the window DPI.
+    let mut probe = windows::Win32::Foundation::POINT::default();
+    let _ = GetCursorPos(&mut probe);
+    let scale = crate::gfx::dpi_at(probe) / 96.0;
     let width = (WIDTH * scale).round() as i32;
     let height = (HEIGHT * scale).round() as i32;
 

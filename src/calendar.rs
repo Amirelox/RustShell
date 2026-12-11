@@ -143,6 +143,17 @@ pub fn is_open() -> bool {
 }
 
 /// Civil date helpers (days counted from 1970-01-01).
+/// Polish month name for a 1-based month index.
+pub fn month_name(month: u32) -> &'static str {
+    MONTHS[(month.clamp(1, 12) - 1) as usize]
+}
+
+/// Today as (year, month, day) straight from the system clock.
+pub fn today() -> (i32, u32, u32) {
+    let time = unsafe { GetLocalTime() };
+    (time.wYear as i32, time.wMonth as u32, time.wDay as u32)
+}
+
 pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -670,6 +681,7 @@ pub unsafe fn toggle(anchor: crate::launcher::Anchor) {
     }
 
     let _ = ShowWindow(hwnd, SW_SHOW);
+    crate::anim::fade_in(hwnd);
     SwitchToThisWindow(hwnd, true);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
@@ -780,6 +792,9 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::anim::handle(hwnd, message, wparam) {
+        return LRESULT(0);
+    }
     match message {
         WM_CREATE => match Calendar::new(hwnd) {
             Ok(calendar) => {

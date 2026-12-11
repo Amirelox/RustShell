@@ -34,7 +34,10 @@ const CLASS_NAME: PCWSTR = w!("RustShellNotifications");
 const WINDOW_TITLE: PCWSTR = w!("RustShell Notifications");
 const TOAST_CLASS: PCWSTR = w!("RustShellToast");
 
-const PANEL_WIDTH: f32 = 360.0;
+const PANEL_WIDTH: f32 = 380.0;
+const CALENDAR_HEIGHT: f32 = 232.0;
+const CALENDAR_HEADER: f32 = 34.0;
+const CALENDAR_CELL: f32 = 28.0;
 const PANEL_HEADER: f32 = 46.0;
 const ENTRY_HEIGHT: f32 = 74.0;
 const PANEL_FOOTER: f32 = 40.0;
@@ -96,6 +99,20 @@ const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("pl-PL");
 
 const TITLE_EMPTY: &str = "Brak powiadomień";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalendarHit {
+    Arrow(i32),
+    Day(u32),
+}
+
+fn current_year() -> i32 {
+    crate::calendar::today().0
+}
+
+fn current_month() -> u32 {
+    crate::calendar::today().1
+}
 const TITLE_HEADER: &str = "Powiadomienia";
 const CLEAR_LABEL: &str = "Wyczyść wszystko";
 
@@ -408,6 +425,10 @@ struct Panel {
     time_format: IDWriteTextFormat,
     hint_format: IDWriteTextFormat,
     hovered_clear: bool,
+    view_year: i32,
+    view_month: u32,
+    hovered_day: Option<u32>,
+    hovered_month_arrow: Option<i32>,
     anchor: RECT,
     edge: u32,
     dpi: u32,
@@ -433,6 +454,10 @@ impl Panel {
             time_format: format(&dwrite, 10.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             hint_format: format(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL)?,
             hovered_clear: false,
+            view_year: current_year(),
+            view_month: current_month(),
+            hovered_day: None,
+            hovered_month_arrow: None,
             anchor: RECT::default(),
             edge: ABE_BOTTOM,
             dpi: 96,
@@ -488,8 +513,8 @@ impl Panel {
     }
 
     fn height_dips(&self) -> f32 {
-        let shown = count().min(MAX_VISIBLE) as f32;
-        PANEL_HEADER + shown * ENTRY_HEIGHT + PANEL_FOOTER + PANEL_PADDING
+        let shown = count().clamp(1, MAX_VISIBLE) as f32;
+        PANEL_HEADER + shown * ENTRY_HEIGHT + CALENDAR_HEIGHT + PANEL_FOOTER + PANEL_PADDING
     }
 
     unsafe fn place(&mut self) {
@@ -536,6 +561,208 @@ impl Panel {
             self.draw();
         }
         let _ = EndPaint(self.hwnd, &paint);
+    }
+
+    /// Calendar below the notification list, like the Windows 11 flyout.
+    unsafe fn draw_calendar(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        let shown = count().clamp(1, MAX_VISIBLE) as f32;
+        let top = PANEL_HEADER + shown * ENTRY_HEIGHT + 6.0;
+        if top + CALENDAR_HEIGHT > size.height {
+            return;
+        }
+        let left = PANEL_PADDING;
+        let right = size.width - PANEL_PADDING;
+
+        if let Some(border) = &self.border {
+            let line = D2D_RECT_F {
+                left,
+                top: top - 4.0,
+                right,
+                bottom: top - 3.0,
+            };
+            target.FillRectangle(&line, border);
+        }
+
+        let header: Vec<u16> = format!(
+            "{} {}",
+            crate::calendar::month_name(self.view_month),
+            self.view_year
+        )
+        .encode_utf16()
+        .collect();
+        if let Some(brush) = &self.text {
+            target.DrawText(
+                &header,
+                &self.header_format,
+                &D2D_RECT_F {
+                    left: left + 34.0,
+                    top,
+                    right: right - 34.0,
+                    bottom: top + CALENDAR_HEADER,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        for (direction, x) in [(-1.0f32, left + 4.0), (1.0, right - 30.0)] {
+            if self.hovered_month_arrow == Some(direction as i32) {
+                if let Some(hover) = &self.hover {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x,
+                            top: top + 4.0,
+                            right: x + 26.0,
+                            bottom: top + CALENDAR_HEADER - 4.0,
+                        },
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, hover);
+                }
+            }
+            let glyph: Vec<u16> = if direction < 0.0 {
+                "\u{2039}".encode_utf16().collect()
+            } else {
+                "\u{203A}".encode_utf16().collect()
+            };
+            if let Some(brush) = &self.text {
+                target.DrawText(
+                    &glyph,
+                    &self.header_format,
+                    &D2D_RECT_F {
+                        left: x,
+                        top,
+                        right: x + 26.0,
+                        bottom: top + CALENDAR_HEADER,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let grid_top = top + CALENDAR_HEADER;
+        let cell_width = (right - left) / 7.0;
+        for (index, label) in ["Pn", "Wt", "Sr", "Cz", "Pt", "So", "Nd"].iter().enumerate() {
+            let glyphs: Vec<u16> = label.encode_utf16().collect();
+            if let Some(brush) = &self.muted {
+                target.DrawText(
+                    &glyphs,
+                    &self.time_format,
+                    &D2D_RECT_F {
+                        left: left + index as f32 * cell_width,
+                        top: grid_top,
+                        right: left + (index + 1) as f32 * cell_width,
+                        bottom: grid_top + 16.0,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let first = crate::calendar::days_from_civil(self.view_year, self.view_month, 1);
+        let offset = crate::calendar::weekday(first) as u32;
+        let total = crate::calendar::days_in_month(self.view_year, self.view_month);
+        let today = crate::calendar::today();
+        let is_current = today.0 == self.view_year && today.1 == self.view_month;
+
+        for slot in 0..42u32 {
+            let day = slot as i32 - offset as i32 + 1;
+            if day < 1 || day as u32 > total {
+                continue;
+            }
+            let day = day as u32;
+            let row = (slot / 7) as f32;
+            let column = (slot % 7) as f32;
+            let rect = D2D_RECT_F {
+                left: left + column * cell_width + 2.0,
+                top: grid_top + 18.0 + row * CALENDAR_CELL,
+                right: left + (column + 1.0) * cell_width - 2.0,
+                bottom: grid_top + 18.0 + (row + 1.0) * CALENDAR_CELL,
+            };
+            let is_today = is_current && day == today.2;
+            if is_today {
+                if let Some(accent) = &self.accent {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, accent);
+                }
+            } else if self.hovered_day == Some(day) {
+                if let Some(hover) = &self.hover {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, hover);
+                }
+            }
+            let glyphs: Vec<u16> = day.to_string().encode_utf16().collect();
+            let brush = if is_today {
+                self.background.as_ref()
+            } else {
+                self.text.as_ref()
+            };
+            if let Some(brush) = brush {
+                target.DrawText(
+                    &glyphs,
+                    &self.time_format,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    fn calendar_hit(&self, size: D2D_SIZE_F, x: f32, y: f32) -> Option<CalendarHit> {
+        let shown = count().clamp(1, MAX_VISIBLE) as f32;
+        let top = PANEL_HEADER + shown * ENTRY_HEIGHT + 6.0;
+        if top + CALENDAR_HEIGHT > size.height || y < top {
+            return None;
+        }
+        let left = PANEL_PADDING;
+        let right = size.width - PANEL_PADDING;
+        if y < top + CALENDAR_HEADER {
+            if x >= left + 4.0 && x < left + 30.0 {
+                return Some(CalendarHit::Arrow(-1));
+            }
+            if x >= right - 30.0 && x < right - 4.0 {
+                return Some(CalendarHit::Arrow(1));
+            }
+            return None;
+        }
+        let grid_top = top + CALENDAR_HEADER + 18.0;
+        if y < grid_top {
+            return None;
+        }
+        let cell_width = (right - left) / 7.0;
+        let row = ((y - grid_top) / CALENDAR_CELL) as usize;
+        let column = ((x - left) / cell_width) as usize;
+        if row >= 6 || column >= 7 || x < left || x > right {
+            return None;
+        }
+        let first = crate::calendar::days_from_civil(self.view_year, self.view_month, 1);
+        let offset = crate::calendar::weekday(first) as i32;
+        let day = (row * 7 + column) as i32 - offset + 1;
+        let total = crate::calendar::days_in_month(self.view_year, self.view_month) as i32;
+        (day >= 1 && day <= total).then_some(CalendarHit::Day(day as u32))
+    }
+
+    fn shift_month(&mut self, delta: i32) {
+        let total = self.view_year * 12 + self.view_month as i32 - 1 + delta;
+        self.view_year = total.div_euclid(12);
+        self.view_month = total.rem_euclid(12) as u32 + 1;
+        self.hovered_day = None;
     }
 
     unsafe fn draw(&mut self) {
@@ -680,6 +907,8 @@ impl Panel {
 
             target.PopAxisAlignedClip();
         }
+
+        self.draw_calendar(&target, size);
 
         let footer = clear_rect(size);
         if self.hovered_clear {
@@ -842,13 +1071,14 @@ unsafe fn show_toast(entry: &Entry) {
 }
 
 unsafe fn place_toast(hwnd: HWND) {
-    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-    let scale = dpi / 96.0;
+    // The toast follows the cursor, so its size comes from that monitor's DPI,
+    // not from the window DPI (still the primary monitor's at creation).
+    let mut cursor = windows::Win32::Foundation::POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let scale = crate::gfx::dpi_at(cursor) / 96.0;
     let width = (TOAST_WIDTH * scale).round() as i32;
     let height = (TOAST_HEIGHT * scale).round() as i32;
 
-    let mut cursor = windows::Win32::Foundation::POINT::default();
-    let _ = GetCursorPos(&mut cursor);
     let monitor = windows::Win32::Graphics::Gdi::MonitorFromPoint(
         cursor,
         MONITOR_DEFAULTTONEAREST,
@@ -868,6 +1098,7 @@ unsafe fn place_toast(hwnd: HWND) {
         }
     };
 
+    crate::trace::line(&format!("toast: scale={scale} cursor={},{} size={}x{}", cursor.x, cursor.y, width, height));
     let margin = (16.0 * scale).round() as i32;
     let _ = SetWindowPos(
         hwnd,
@@ -1004,7 +1235,16 @@ unsafe extern "system" fn panel_wndproc(
                     .as_ref()
                     .map(|target| target.GetSize())
                     .unwrap_or_default();
-                clear_now = size.width > 0.0 && contains(clear_rect(size), x, y);
+                match panel.calendar_hit(size, x, y) {
+                    Some(CalendarHit::Arrow(direction)) => {
+                        panel.shift_month(direction);
+                        panel.place();
+                    }
+                    Some(CalendarHit::Day(_)) => {}
+                    None => {
+                        clear_now = size.width > 0.0 && contains(clear_rect(size), x, y);
+                    }
+                }
             }
             if clear_now {
                 clear();

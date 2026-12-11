@@ -125,6 +125,11 @@ impl Item {
         self.separator = true;
         self
     }
+
+    pub fn with_separator_first(mut self, separator: bool) -> Self {
+        self.separator = separator;
+        self
+    }
 }
 
 struct Row {
@@ -509,6 +514,7 @@ pub unsafe fn show(
     menu.callback = Some(callback);
     menu.place(anchor, dpi);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    crate::anim::fade_in(hwnd);
     let _ = SetWindowPos(
         hwnd,
         Some(HWND_TOPMOST),
@@ -583,6 +589,9 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::anim::handle(hwnd, message, wparam) {
+        return LRESULT(0);
+    }
     match message {
         WM_CREATE => match Menu::new(hwnd) {
             Ok(menu) => {
