@@ -45,12 +45,6 @@ const TILES_TOP: f32 = PADDING + SLIDER_ROW * 2.0 + 6.0;
 const HEIGHT: f32 = TILES_TOP + TILE_HEIGHT + TILE_GAP + PADDING;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 
-const BG: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.106,
-    g: 0.110,
-    b: 0.125,
-    a: 1.0,
-};
 const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.22,
     g: 0.23,
@@ -85,12 +79,6 @@ const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.62,
     g: 0.64,
     b: 0.68,
-    a: 1.0,
-};
-const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.30,
-    g: 0.76,
-    b: 1.0,
     a: 1.0,
 };
 
@@ -231,14 +219,16 @@ impl QuickSettings {
                 let target = self
                     .d2d
                     .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
-                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
+                self.background =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout(), None)?);
                 self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
                 self.track = Some(target.CreateSolidColorBrush(&TRACK, None)?);
                 self.tile = Some(target.CreateSolidColorBrush(&TILE, None)?);
                 self.tile_on = Some(target.CreateSolidColorBrush(&TILE_ON, None)?);
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
                 self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
-                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.accent =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout_accent(), None)?);
                 self.target = Some(target);
             }
             Some(target) => {
@@ -337,7 +327,7 @@ impl QuickSettings {
             return;
         };
         target.BeginDraw();
-        target.Clear(Some(&BG));
+        target.Clear(Some(&crate::theme::flyout()));
         let size = target.GetSize();
 
         if let Some(border) = &self.border {

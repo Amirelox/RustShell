@@ -49,8 +49,9 @@ const TRAY_SLOT: f32 = crate::tokens::TRAY_SLOT;
 const TRAY_ICON: f32 = 16.0;
 const MAX_TRAY_VISIBLE: usize = crate::tray::INLINE_LIMIT;
 const TRAY_OVERFLOW_SLOT: f32 = crate::tokens::TRAY_OVERFLOW_WIDTH;
-const NOTIFY_SLOT: f32 = 28.0;
-const TASKVIEW_SLOT: f32 = 30.0;
+const BELL_WIDTH: f32 = crate::tokens::BELL_WIDTH;
+const TASKVIEW_SLOT: f32 = crate::tokens::TASK_VIEW_WIDTH;
+const SYSTEM_TRAY_WIDTH: f32 = crate::tokens::SYSTEM_TRAY_WIDTH;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
@@ -61,7 +62,10 @@ const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
 const LOCALE: PCWSTR = w!("en-US");
 const GLYPH_BELL: &str = "\u{E7ED}";
 const GLYPH_TASKVIEW: &str = "\u{E7C4}";
-const GLYPH_SETTINGS: &str = "\u{E713}";
+const GLYPH_WIFI: &str = "\u{E701}";
+const GLYPH_VOLUME: &str = "\u{E767}";
+const GLYPH_MUTE: &str = "\u{E74F}";
+const GLYPH_BATTERY: &str = "\u{E83F}";
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -742,19 +746,42 @@ impl Taskbar {
         let top = 4.0;
         let bottom = (size.height - 4.0).max(top);
         self.start_rect = D2D_RECT_F {
-            left: 6.0,
+            left: 0.0,
             top,
-            right: 6.0 + START_WIDTH,
+            right: START_WIDTH,
             bottom,
         };
 
-        let clock_left = (size.width - CLOCK_AREA).max(self.start_rect.right);
+        // Right side, from the screen edge inwards, matches Windows 11:
+        // [clock][bell?][battery][volume][wifi][chevron][tray icons].
+        let clock_right = size.width - crate::tokens::RIGHT_MARGIN;
+        let clock_left = (clock_right - CLOCK_AREA).max(self.start_rect.right);
         self.clock_rect = D2D_RECT_F {
             left: clock_left,
             top,
-            right: size.width - crate::tokens::RIGHT_MARGIN,
+            right: clock_right,
             bottom,
         };
+        // Windows shows the bell only while there are unread notifications.
+        let bell_width = if crate::notify::unread() > 0 {
+            BELL_WIDTH
+        } else {
+            0.0
+        };
+        self.notify_rect = D2D_RECT_F {
+            left: clock_left - bell_width,
+            top,
+            right: clock_left,
+            bottom,
+        };
+        let system_right = self.notify_rect.left;
+        self.quicksettings_rect = D2D_RECT_F {
+            left: (system_right - SYSTEM_TRAY_WIDTH).max(self.start_rect.right),
+            top,
+            right: system_right,
+            bottom,
+        };
+
         self.tray_slots = crate::tray::visible_indices(MAX_TRAY_VISIBLE);
         self.visible_tray = self.tray_slots.len();
         let overflow = self.has_tray_overflow();
@@ -762,11 +789,12 @@ impl Taskbar {
         if overflow {
             tray_width += TRAY_OVERFLOW_SLOT;
         }
-        tray_width = tray_width.min((clock_left - self.start_rect.right - BUTTON_GAP).max(0.0));
+        tray_width =
+            tray_width.min((self.quicksettings_rect.left - self.start_rect.right).max(0.0));
         self.tray_rect = D2D_RECT_F {
-            left: clock_left - tray_width,
+            left: self.quicksettings_rect.left - tray_width,
             top,
-            right: clock_left,
+            right: self.quicksettings_rect.left,
             bottom,
         };
         self.overflow_rect = if overflow {
@@ -783,18 +811,6 @@ impl Taskbar {
                 right: 0.0,
                 bottom: 0.0,
             }
-        };
-        self.notify_rect = D2D_RECT_F {
-            left: (self.tray_rect.left - NOTIFY_SLOT).max(self.start_rect.right),
-            top,
-            right: self.tray_rect.left,
-            bottom,
-        };
-        self.quicksettings_rect = D2D_RECT_F {
-            left: (self.notify_rect.left - NOTIFY_SLOT).max(self.start_rect.right),
-            top,
-            right: self.notify_rect.left,
-            bottom,
         };
         self.taskview_rect = D2D_RECT_F {
             left: (self.start_rect.right + BUTTON_GAP).min(self.quicksettings_rect.left),
@@ -928,12 +944,7 @@ impl Taskbar {
 
         self.draw_tray_highlight(&target);
         self.draw_notify_button(&target);
-        self.draw_glyph_button(
-            &target,
-            self.quicksettings_rect,
-            GLYPH_SETTINGS,
-            self.hovered == Some(Hit::QuickSettings) || crate::quicksettings::is_open(),
-        );
+        self.draw_system_tray(&target);
         self.draw_glyph_button(
             &target,
             self.taskview_rect,
@@ -944,7 +955,7 @@ impl Taskbar {
         self.draw_focus(&target);
 
         if let Some(muted) = &self.muted {
-            if self.hovered == Some(Hit::Clock) || crate::calendar::is_open() {
+            if self.hovered == Some(Hit::Clock) || crate::notify::is_open() {
                 if let Some(brush) = &self.hover {
                     let rounded = D2D1_ROUNDED_RECT {
                         rect: self.clock_rect,
@@ -1253,6 +1264,72 @@ impl Taskbar {
         }
     }
 
+    /// Network, volume and battery buttons. Any of them opens Quick Settings,
+    /// which is where Windows 11 puts Wi-Fi, Bluetooth and the sliders.
+    fn draw_system_tray(&self, target: &ID2D1HwndRenderTarget) {
+        if self.quicksettings_rect.right <= self.quicksettings_rect.left {
+            return;
+        }
+        let hovered = self.hovered == Some(Hit::QuickSettings);
+        let open = crate::quicksettings::is_open();
+        unsafe {
+            if (hovered || open)
+                && let Some(hover) = &self.hover
+            {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: self.quicksettings_rect.left + 2.0,
+                        top: self.quicksettings_rect.top + 4.0,
+                        right: self.quicksettings_rect.right - 2.0,
+                        bottom: self.quicksettings_rect.bottom - 4.0,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                target.FillRoundedRectangle(&rounded, hover);
+            }
+            let brush = if hovered || open {
+                self.text.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            let Some(brush) = brush else {
+                return;
+            };
+            let volume = if crate::audio::muted() {
+                GLYPH_MUTE
+            } else {
+                GLYPH_VOLUME
+            };
+            let mut entries = vec![
+                (GLYPH_WIFI, crate::tokens::TRAY_WIFI_WIDTH),
+                (volume, crate::tokens::TRAY_VOLUME_WIDTH),
+            ];
+            if crate::audio::has_battery() {
+                entries.push((GLYPH_BATTERY, crate::tokens::TRAY_BATTERY_WIDTH));
+            }
+            let mut left = self.quicksettings_rect.left;
+            for (glyph, width) in entries {
+                let rect = D2D_RECT_F {
+                    left,
+                    top: self.quicksettings_rect.top + 4.0,
+                    right: left + width,
+                    bottom: self.quicksettings_rect.bottom - 4.0,
+                };
+                let units: Vec<u16> = glyph.encode_utf16().collect();
+                target.DrawText(
+                    &units,
+                    &self.glyph_format,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                left += width;
+            }
+        }
+    }
+
     fn draw_tray_highlight(&self, target: &ID2D1HwndRenderTarget) {
         if self.overflow_rect.right > self.overflow_rect.left {
             if let Some(muted) = &self.muted {
@@ -1316,6 +1393,14 @@ impl Taskbar {
     fn update_tooltip(&mut self, hit: Option<Hit>) {
         let text = match hit {
             Some(Hit::Tray(index)) => crate::tray::tip_at(index),
+            Some(Hit::Clock) => {
+                let (year, month, day) = crate::calendar::today();
+                Some(crate::calendar::long_date(year, month, day))
+            }
+            Some(Hit::TrayOverflow) => Some("Pokaż ukryte ikony".to_string()),
+            Some(Hit::QuickSettings) => Some("Sieć, głośność i bateria".to_string()),
+            Some(Hit::Notifications) => Some("Powiadomienia".to_string()),
+            Some(Hit::TaskView) => Some("Widok zadań".to_string()),
             _ => None,
         };
         if text == self.tooltip_text {
@@ -2723,11 +2808,13 @@ pub unsafe extern "system" fn wndproc(
                     Some(Hit::Clock) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
-                            crate::calendar::toggle(crate::launcher::Anchor {
+                            // Windows 11 opens the notification panel (with the
+                            // calendar next to it) from the clock.
+                            crate::notify::toggle_panel(
                                 bar,
-                                edge: taskbar.config.edge,
-                                dpi: GetDpiForWindow(hwnd),
-                            });
+                                taskbar.config.edge,
+                                GetDpiForWindow(hwnd),
+                            );
                         }
                     }
                     None => {}
@@ -2808,6 +2895,7 @@ pub unsafe extern "system" fn wndproc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            crate::theme::refresh_flyout();
             let theme = crate::theme::Theme::effective();
             if let Some(taskbar) = state(hwnd) {
                 if theme != taskbar.theme {

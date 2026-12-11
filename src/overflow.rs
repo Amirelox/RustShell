@@ -39,7 +39,7 @@ const COLUMNS: usize = 4;
 const CELL: f32 = 40.0;
 const GAP: f32 = 4.0;
 const PADDING: f32 = 8.0;
-const ICON: f32 = 16.0;
+const ICON: f32 = 20.0;
 const EDGE_GAP: f32 = 8.0;
 const CLOSE_GUARD_MILLIS: u64 = 250;
 /// Not exported by the `windows` crate, but the flyout needs it for hover exit.
@@ -176,7 +176,7 @@ impl Overflow {
         // Rebuild the brushes so a theme or accent change shows up on reopen.
         if let Some(target) = &self.target {
             let theme = crate::theme::Theme::effective();
-            self.background = Some(target.CreateSolidColorBrush(&theme.background, None)?);
+            self.background = Some(target.CreateSolidColorBrush(&crate::theme::flyout(), None)?);
             self.border = Some(target.CreateSolidColorBrush(&theme.border, None)?);
             self.hover = Some(target.CreateSolidColorBrush(&theme.hover, None)?);
         }
@@ -200,9 +200,9 @@ impl Overflow {
         }
         let work = info.rcWork;
 
-        let x = (self.anchor.right - width)
-            .max(work.left)
-            .min(work.right - width);
+        // Windows 11 centres the panel on the chevron.
+        let centre = (self.anchor.left + self.anchor.right) / 2;
+        let x = (centre - width / 2).max(work.left).min(work.right - width);
         let y = if self.edge == ABE_TOP {
             self.anchor.bottom + gap
         } else {

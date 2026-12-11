@@ -77,6 +77,7 @@ fn main() -> windows::core::Result<()> {
         }
     }
     trace::init();
+    theme::refresh_flyout();
 
     let wallpaper = wallpaper::inspect();
     let wallpaper_broken = matches!(wallpaper.verdict, wallpaper::Verdict::Broken { .. });

@@ -54,12 +54,6 @@ const MAX_RECENT_SHOWN: usize = 5;
 const APP_CACHE_MILLIS: u64 = 300_000;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 
-const BG: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.106,
-    g: 0.110,
-    b: 0.125,
-    a: 1.0,
-};
 const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.22,
     g: 0.23,
@@ -94,12 +88,6 @@ const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.62,
     g: 0.64,
     b: 0.68,
-    a: 1.0,
-};
-const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.30,
-    g: 0.76,
-    b: 1.0,
     a: 1.0,
 };
 
@@ -419,14 +407,16 @@ impl Launcher {
                 let target = self
                     .d2d
                     .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
-                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
+                self.background =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout(), None)?);
                 self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
                 self.panel = Some(target.CreateSolidColorBrush(&PANEL, None)?);
                 self.hover = Some(target.CreateSolidColorBrush(&HOVER, None)?);
                 self.active = Some(target.CreateSolidColorBrush(&ACTIVE, None)?);
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
                 self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
-                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.accent =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout_accent(), None)?);
                 self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
                 self.target = Some(target);
             }
@@ -811,7 +801,7 @@ impl Launcher {
         };
 
         target.BeginDraw();
-        target.Clear(Some(&BG));
+        target.Clear(Some(&crate::theme::flyout()));
 
         let size = target.GetSize();
         self.last_size = size;

@@ -12,6 +12,7 @@
 //! flat colours below are the composited equivalents; matching the Mica layer
 //! itself is a separate task (see plan 7.19).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicI8, Ordering};
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -46,6 +47,34 @@ pub struct Theme {
     pub text: D2D1_COLOR_F,
     pub muted: D2D1_COLOR_F,
     pub on_accent: D2D1_COLOR_F,
+    /// Elevated surface used by flyouts (start menu, panels), lighter than the bar.
+    pub flyout: D2D1_COLOR_F,
+}
+
+thread_local! {
+    /// Cached flyout palette so painting never touches the registry.
+    static FLYOUT_PALETTE: Cell<(D2D1_COLOR_F, D2D1_COLOR_F)> = const {
+        Cell::new((
+            D2D1_COLOR_F { r: 0.165, g: 0.169, b: 0.176, a: 1.0 },
+            D2D1_COLOR_F { r: 0.0, g: 0.379, b: 0.996, a: 1.0 },
+        ))
+    };
+}
+
+/// Flyout background colour (measured: `#2A2B2D` in the dark theme).
+pub fn flyout() -> D2D1_COLOR_F {
+    FLYOUT_PALETTE.with(|palette| palette.get().0)
+}
+
+/// Accent used inside flyouts (sliders, selection, today).
+pub fn flyout_accent() -> D2D1_COLOR_F {
+    FLYOUT_PALETTE.with(|palette| palette.get().1)
+}
+
+/// Refreshes the cached flyout palette from the live theme.
+pub fn refresh_flyout() {
+    let theme = Theme::effective();
+    FLYOUT_PALETTE.with(|palette| palette.set((theme.flyout, theme.accent)));
 }
 
 const fn rgb(r: f32, g: f32, b: f32) -> D2D1_COLOR_F {
@@ -67,7 +96,8 @@ impl Theme {
             // Default Windows 11 accent, replaced by the registry value.
             accent: hex(0x00FF_C24C),
             background: hex(0x0020_2020),
-            border: hex(0x002A_2A2A),
+            flyout: hex(0x002A_2B2D),
+            border: hex(0x0043_4343),
             hover: hex(0x002D_2D2D),
             active: hex(0x003A_3A3A),
             text: hex(0x00F0_F0F0),
@@ -82,6 +112,7 @@ impl Theme {
             high_contrast: false,
             accent: hex(0x00FF_C24C),
             background: hex(0x00F3_F3F3),
+            flyout: hex(0x00F9_F9F9),
             border: hex(0x00E5_E5E5),
             hover: hex(0x00E9_E9E9),
             active: hex(0x00DA_DADA),
@@ -130,6 +161,7 @@ impl Theme {
         let text = system_color(COLOR_WINDOWTEXT);
         let highlight = system_color(COLOR_HIGHLIGHT);
         self.background = window;
+        self.flyout = window;
         self.border = system_color(COLOR_BTNSHADOW);
         self.hover = highlight;
         self.active = highlight;

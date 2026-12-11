@@ -139,6 +139,9 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
+/// The notification panel owns the calendar now, so this flyout is only kept
+/// for `--calendar-demo` style debugging.
+#[allow(dead_code)]
 pub fn is_open() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
@@ -147,6 +150,28 @@ pub fn is_open() -> bool {
 /// Polish month name for a 1-based month index.
 pub fn month_name(month: u32) -> &'static str {
     MONTHS[(month.clamp(1, 12) - 1) as usize]
+}
+
+/// Polish genitive month name, as used in dates ("11 grudnia").
+pub fn month_name_genitive(month: u32) -> &'static str {
+    MONTHS_GENITIVE[(month.clamp(1, 12) - 1) as usize]
+}
+
+/// Polish weekday name for a date, e.g. "piątek".
+pub fn weekday_name(year: i32, month: u32, day: u32) -> &'static str {
+    WEEKDAYS[weekday(days_from_civil(year, month, day))]
+}
+
+/// Long date the way the Windows clock tooltip shows it:
+/// "piątek, 11 grudnia 2026".
+pub fn long_date(year: i32, month: u32, day: u32) -> String {
+    format!(
+        "{}, {} {} {}",
+        weekday_name(year, month, day),
+        day,
+        month_name_genitive(month),
+        year
+    )
 }
 
 /// Today as (year, month, day) straight from the system clock.
@@ -656,6 +681,7 @@ unsafe fn hide(hwnd: HWND) {
 }
 
 /// Toggles the flyout anchored to the taskbar clock.
+#[allow(dead_code)]
 pub unsafe fn toggle(anchor: crate::launcher::Anchor) {
     let hwnd = match ensure_window() {
         Ok(hwnd) => hwnd,

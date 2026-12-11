@@ -77,6 +77,25 @@ pub fn set_volume(percent: u32) {
     }
 }
 
+/// True when the machine has a battery; Windows hides the tray battery icon
+/// on desktops.
+pub fn has_battery() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status).is_ok() && status.BatteryFlag != 128 }
+}
+
+/// Battery level in percent, when the platform reports one.
+#[allow(dead_code)]
+pub fn battery_percent() -> Option<u32> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+        return None;
+    }
+    (status.BatteryLifePercent <= 100).then_some(status.BatteryLifePercent as u32)
+}
+
 pub fn toggle_mute() {
     if let Some(endpoint) = endpoint() {
         unsafe {

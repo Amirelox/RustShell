@@ -43,12 +43,6 @@ const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
 const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
 const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x0000_0010;
 
-const BG: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.106,
-    g: 0.110,
-    b: 0.125,
-    a: 1.0,
-};
 const CARD: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.16,
     g: 0.165,
@@ -71,12 +65,6 @@ const TEXT: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.94,
     g: 0.94,
     b: 0.95,
-    a: 1.0,
-};
-const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.30,
-    g: 0.76,
-    b: 1.0,
     a: 1.0,
 };
 
@@ -170,12 +158,14 @@ impl Previews {
                 let target = self
                     .d2d
                     .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
-                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
+                self.background =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout(), None)?);
                 self.card = Some(target.CreateSolidColorBrush(&CARD, None)?);
                 self.hover = Some(target.CreateSolidColorBrush(&HOVER, None)?);
                 self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
-                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.accent =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout_accent(), None)?);
                 self.target = Some(target);
             }
             Some(target) => {
@@ -263,7 +253,7 @@ impl Previews {
             return;
         };
         target.BeginDraw();
-        target.Clear(Some(&BG));
+        target.Clear(Some(&crate::theme::flyout()));
         let size = target.GetSize();
 
         if let Some(border) = &self.border {

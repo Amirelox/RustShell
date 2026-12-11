@@ -51,12 +51,6 @@ const TOAST_TIMER: usize = 1;
 const TOAST_LIFETIME: u32 = 6000;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 
-const BG: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.106,
-    g: 0.110,
-    b: 0.125,
-    a: 1.0,
-};
 const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.22,
     g: 0.23,
@@ -85,12 +79,6 @@ const MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.62,
     g: 0.64,
     b: 0.68,
-    a: 1.0,
-};
-const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.30,
-    g: 0.76,
-    b: 1.0,
     a: 1.0,
 };
 
@@ -274,11 +262,13 @@ impl Toast {
                 let target = self
                     .d2d
                     .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
-                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
+                self.background =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout(), None)?);
                 self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
                 self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
-                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.accent =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout_accent(), None)?);
                 self.target = Some(target);
             }
             Some(target) => {
@@ -306,7 +296,7 @@ impl Toast {
             return;
         };
         target.BeginDraw();
-        target.Clear(Some(&BG));
+        target.Clear(Some(&crate::theme::flyout()));
         let size = target.GetSize();
 
         if let Some(border) = &self.border {
@@ -492,13 +482,15 @@ impl Panel {
                 let target = self
                     .d2d
                     .CreateHwndRenderTarget(&properties, &hwnd_properties)?;
-                self.background = Some(target.CreateSolidColorBrush(&BG, None)?);
+                self.background =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout(), None)?);
                 self.border = Some(target.CreateSolidColorBrush(&BORDER, None)?);
                 self.panel = Some(target.CreateSolidColorBrush(&PANEL_BG, None)?);
                 self.hover = Some(target.CreateSolidColorBrush(&HOVER, None)?);
                 self.text = Some(target.CreateSolidColorBrush(&TEXT, None)?);
                 self.muted = Some(target.CreateSolidColorBrush(&MUTED, None)?);
-                self.accent = Some(target.CreateSolidColorBrush(&ACCENT, None)?);
+                self.accent =
+                    Some(target.CreateSolidColorBrush(&crate::theme::flyout_accent(), None)?);
                 self.target = Some(target);
             }
             Some(target) => {
@@ -773,7 +765,7 @@ impl Panel {
             return;
         };
         target.BeginDraw();
-        target.Clear(Some(&BG));
+        target.Clear(Some(&crate::theme::flyout()));
         let size = target.GetSize();
 
         if let Some(border) = &self.border {

@@ -20,6 +20,16 @@ pub const SEARCH_WIDTH: f32 = 44.0;
 pub const APP_BUTTON_WIDTH: f32 = 44.0;
 pub const APP_BUTTON_HEIGHT: f32 = 48.0;
 
+/// Task view button. Measured: 44 DIP (same as an app button).
+pub const TASK_VIEW_WIDTH: f32 = 44.0;
+
+/// System tray buttons that open Quick Settings. Measured 24 DIP each, the
+/// battery badge is 28.
+pub const TRAY_WIFI_WIDTH: f32 = 24.0;
+pub const TRAY_VOLUME_WIDTH: f32 = 24.0;
+pub const TRAY_BATTERY_WIDTH: f32 = 28.0;
+pub const SYSTEM_TRAY_WIDTH: f32 = TRAY_WIFI_WIDTH + TRAY_VOLUME_WIDTH + TRAY_BATTERY_WIDTH;
+
 /// Application icon inside a button. Estimated 24 DIP (needs a pixel probe of
 /// the icon bounds; UIA only reports the button).
 pub const APP_ICON: f32 = 24.0;
@@ -52,9 +62,6 @@ pub const BELL_WIDTH: f32 = 40.0;
 
 /// Quick settings button. Estimated 40 DIP.
 pub const QUICK_SETTINGS_WIDTH: f32 = 40.0;
-
-/// Task view button. Estimated 48 DIP.
-pub const TASK_VIEW_WIDTH: f32 = 48.0;
 
 /// Corner radius of a hovered/active button. Windows 11 uses 4 DIP.
 pub const BUTTON_RADIUS: f32 = 4.0;
