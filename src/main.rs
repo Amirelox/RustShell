@@ -12,6 +12,7 @@ mod menu;
 mod names;
 mod notify;
 mod osd;
+mod overflow;
 mod pins;
 mod previews;
 mod quicksettings;
@@ -167,7 +168,10 @@ fn main() -> windows::core::Result<()> {
                 .split_once('=')
                 .and_then(|(_, value)| value.parse::<usize>().ok())
                 .unwrap_or(1);
-            tray::register_demo_icons(count);
+            // `--tray-demo-hidden=N` registers icons the app marks hidden, so the
+            // chevron and the "hidden icons" flyout can be exercised.
+            let hidden = value.starts_with("--tray-demo-hidden");
+            tray::register_demo_icons(count, hidden);
         }
         if arguments.iter().any(|argument| argument == "--notify-demo") {
             tray::send_demo_balloon();

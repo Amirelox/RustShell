@@ -110,6 +110,35 @@ pub fn visible_count() -> usize {
     ICONS.with(|icons| icons.borrow().iter().filter(|icon| !icon.hidden).count())
 }
 
+/// How many icons the bar draws inline before the rest move behind the chevron.
+pub const INLINE_LIMIT: usize = 6;
+
+/// Number of icons the application asked to hide (`NIS_HIDDEN`).
+pub fn hidden_count() -> usize {
+    ICONS.with(|icons| icons.borrow().iter().filter(|icon| icon.hidden).count())
+}
+
+/// Indices shown by the chevron flyout: hidden icons first, then the ones that
+/// did not fit inline. Windows keeps its own order, this one is stable and
+/// predictable.
+pub fn overflow_indices(inline_limit: usize) -> Vec<usize> {
+    ICONS.with(|icons| {
+        let icons = icons.borrow();
+        let hidden = icons
+            .iter()
+            .enumerate()
+            .filter(|(_, icon)| icon.hidden)
+            .map(|(index, _)| index);
+        let spill = icons
+            .iter()
+            .enumerate()
+            .filter(|(_, icon)| !icon.hidden)
+            .map(|(index, _)| index)
+            .skip(inline_limit);
+        hidden.chain(spill).collect()
+    })
+}
+
 /// `NIN_SELECT`, `NIN_KEYSELECT` and `NIN_BALLOONUSERCLICK` are what a v4 icon
 /// expects in `HIWORD(lParam)` instead of raw mouse messages.
 const NIN_SELECT: u32 = 0x0400;
@@ -248,6 +277,7 @@ struct Notification {
     info: String,
     info_title: String,
     state: u32,
+    state_mask: u32,
     version: u32,
 }
 
@@ -346,7 +376,9 @@ unsafe fn parse_notification(data: &COPYDATASTRUCT) -> Option<Notification> {
             tip: read_tip(base, size, header + tip_offset),
             info: read_tip(base, size, header + tip_offset + 256),
             info_title: read_tip(base, size, header + tip_offset + 768),
-            state: read_u32(base, size, header + flags_offset + 4),
+            // szTip is 128 wide chars, so dwState sits 256 bytes after it.
+            state: read_u32(base, size, header + tip_offset + 256),
+            state_mask: read_u32(base, size, header + tip_offset + 260),
             version: read_u32(base, size, header + version_offset),
         });
     }
@@ -362,6 +394,17 @@ unsafe fn resolve_icon(notify: &Notification) -> Option<HICON> {
     crate::icons::for_window(notify.hwnd, &format!("hwnd:{}", notify.hwnd.0 as isize))
 }
 
+/// `NIS_HIDDEN` only counts when the mask selects it; some apps pass a zero
+/// mask while still asking for a state change.
+fn notify_requests_hidden(notify: &Notification) -> bool {
+    let mask = if notify.state_mask == 0 {
+        NIS_HIDDEN
+    } else {
+        notify.state_mask
+    };
+    notify.state & mask & NIS_HIDDEN != 0
+}
+
 unsafe fn upsert(notify: &Notification) {
     let icon = resolve_icon(notify);
     ICONS.with(|icons| {
@@ -375,7 +418,7 @@ unsafe fn upsert(notify: &Notification) {
             existing.icon = icon;
             existing.flags = notify.flags;
             if notify.flags & NIF_STATE != 0 {
-                existing.hidden = notify.state & NIS_HIDDEN != 0;
+                existing.hidden = notify.flags & NIF_STATE != 0 && notify_requests_hidden(notify);
             }
             return;
         }
@@ -387,7 +430,7 @@ unsafe fn upsert(notify: &Notification) {
             icon,
             version: 0,
             flags: notify.flags,
-            hidden: notify.flags & NIF_STATE != 0 && notify.state & NIS_HIDDEN != 0,
+            hidden: notify.flags & NIF_STATE != 0 && notify_requests_hidden(notify),
         });
     });
 }
@@ -442,15 +485,31 @@ unsafe fn on_copy_data(hwnd: HWND, data: &COPYDATASTRUCT) {
         };
         crate::notify::push(&title, &notify.info);
     }
+    if std::env::var_os("RUSTSHELL_TRAY_DUMP").is_some() {
+        let base = data.lpData as *const u8;
+        let size = data.cbData as usize;
+        let mut text = String::new();
+        for offset in [
+            0usize, 8, 16, 20, 24, 32, 40, 288, 296, 304, 536, 544, 552, 560,
+        ] {
+            text.push_str(&format!(" {offset}={:#x}", read_u32(base, size, offset)));
+        }
+        crate::trace::line(&format!("tray: dump{text}"));
+    }
     crate::trace::line(&format!(
-        "tray: dwData={} hwnd={:?} uid={} icons={}",
+        "tray: dwData={} hwnd={:?} uid={} icons={} flags={:#x} state={:#x} mask={:#x} cbData={}",
         data.dwData,
         notify.hwnd.0,
         notify.uid,
-        count()
+        count(),
+        notify.flags,
+        notify.state,
+        notify.state_mask,
+        data.cbData
     ));
 
     crate::taskbar::repaint_bars();
+    crate::overflow::repaint();
     let _ = hwnd;
 }
 unsafe extern "system" fn wndproc(
@@ -476,7 +535,7 @@ unsafe extern "system" fn wndproc(
 /// Registers test icons through the public `Shell_NotifyIcon` API, exactly the
 /// way a third party application would. Used by `--tray-demo[=N]` to prove the
 /// whole protocol round trip (registration, painting, click forwarding).
-pub unsafe fn register_demo_icons(count: usize) {
+pub unsafe fn register_demo_icons(count: usize, hidden: bool) {
     let Ok(instance) = GetModuleHandleW(None) else {
         return;
     };
@@ -507,6 +566,11 @@ pub unsafe fn register_demo_icons(count: usize) {
 
     for index in 1..=count.max(1) {
         let mut data = demo_data(hwnd, index as u32);
+        if hidden {
+            data.uFlags |= windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(NIF_STATE);
+            data.dwState = windows::Win32::UI::Shell::NOTIFY_ICON_STATE(NIS_HIDDEN);
+            data.dwStateMask = windows::Win32::UI::Shell::NOTIFY_ICON_STATE(NIS_HIDDEN);
+        }
         let tip: Vec<u16> = format!("RustShell tray demo {index}")
             .encode_utf16()
             .collect();
@@ -515,7 +579,9 @@ pub unsafe fn register_demo_icons(count: usize) {
         let _ =
             windows::Win32::UI::Shell::Shell_NotifyIconW(windows::Win32::UI::Shell::NIM_ADD, &data);
     }
-    crate::trace::line(&format!("tray: registered {count} demo icon(s)"));
+    crate::trace::line(&format!(
+        "tray: registered {count} demo icon(s) hidden={hidden}"
+    ));
 }
 
 unsafe fn demo_data(hwnd: HWND, uid: u32) -> NOTIFYICONDATAW {
@@ -692,6 +758,9 @@ mod tests {
                 buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
             }
             put32(&mut buffer, 8 + 800, 4); // uVersion
+            put32(&mut buffer, 20, 3 | NIF_STATE); // uFlags
+            put32(&mut buffer, 288, NIS_HIDDEN); // dwState, za szTip
+            put32(&mut buffer, 292, NIS_HIDDEN); // dwStateMask
 
             let mut copy = COPYDATASTRUCT {
                 dwData: CD_ADD,
@@ -704,12 +773,37 @@ mod tests {
             assert_eq!(notify.callback, 0x1234);
             assert_eq!(notify.tip, "Spakowana");
             assert_eq!(notify.version, 4);
+            assert!(notify_requests_hidden(&notify), "NIS_HIDDEN nie odczytany");
 
             // nieistniejace okno musi zostac odrzucone
             put32(&mut buffer, 12, 0xDEAD_BEEF);
             copy.lpData = buffer.as_mut_ptr() as *mut c_void;
             assert!(parse_notification(&copy).is_none());
         }
+    }
+
+    #[test]
+    fn overflow_lists_hidden_before_spill() {
+        ICONS.with(|icons| {
+            let mut icons = icons.borrow_mut();
+            icons.clear();
+            for index in 0..4u32 {
+                icons.push(TrayIcon {
+                    hwnd: HWND::default(),
+                    uid: index,
+                    callback: 0,
+                    tip: format!("ikona {index}"),
+                    icon: None,
+                    version: 0,
+                    flags: 0,
+                    hidden: index == 1,
+                });
+            }
+        });
+        assert_eq!(hidden_count(), 1);
+        assert_eq!(overflow_indices(4), vec![1]);
+        assert_eq!(overflow_indices(2), vec![1, 3]);
+        ICONS.with(|icons| icons.borrow_mut().clear());
     }
 
     fn send(host: HWND, data: &mut NOTIFYICONDATAW, message: usize) {

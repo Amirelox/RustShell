@@ -47,7 +47,7 @@ const ICON_SIZE: f32 = crate::tokens::APP_ICON;
 const CLOCK_AREA: f32 = crate::tokens::CLOCK_WIDTH;
 const TRAY_SLOT: f32 = crate::tokens::TRAY_SLOT;
 const TRAY_ICON: f32 = 16.0;
-const MAX_TRAY_VISIBLE: usize = 6;
+const MAX_TRAY_VISIBLE: usize = crate::tray::INLINE_LIMIT;
 const TRAY_OVERFLOW_SLOT: f32 = crate::tokens::TRAY_OVERFLOW_WIDTH;
 const NOTIFY_SLOT: f32 = 28.0;
 const TASKVIEW_SLOT: f32 = 30.0;
@@ -222,7 +222,6 @@ pub struct Taskbar {
     last_date: String,
     #[allow(dead_code)] // used by the window previews (T4)
     task_format: IDWriteTextFormat,
-    count_format: IDWriteTextFormat,
     glyph_format: IDWriteTextFormat,
     callback_message: u32,
     appbar_registered: bool,
@@ -275,7 +274,6 @@ impl Taskbar {
         let clock_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let date_format = text_format(&dwrite, 10.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let count_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let glyph_format = glyph_text_format(&dwrite, 13.0)?;
 
         Ok(Self {
@@ -296,7 +294,6 @@ impl Taskbar {
             date_format,
             last_date: String::new(),
             task_format,
-            count_format,
             glyph_format,
             callback_message: RegisterWindowMessageW(w!("RustShellTaskbarAppBar")),
             appbar_registered: false,
@@ -728,13 +725,17 @@ impl Taskbar {
                 self.hovered = None;
             }
         }
-        if self.hovered == Some(Hit::TrayOverflow)
-            && crate::tray::visible_count() <= MAX_TRAY_VISIBLE
-        {
+        if self.hovered == Some(Hit::TrayOverflow) && !self.has_tray_overflow() {
             self.hovered = None;
         }
 
         changed
+    }
+
+    /// True when the chevron has something to show: hidden icons or icons that
+    /// did not fit inline.
+    fn has_tray_overflow(&self) -> bool {
+        crate::tray::hidden_count() > 0 || crate::tray::visible_count() > MAX_TRAY_VISIBLE
     }
 
     fn layout(&mut self, size: D2D_SIZE_F) {
@@ -754,10 +755,9 @@ impl Taskbar {
             right: size.width - crate::tokens::RIGHT_MARGIN,
             bottom,
         };
-        let total = crate::tray::visible_count();
         self.tray_slots = crate::tray::visible_indices(MAX_TRAY_VISIBLE);
         self.visible_tray = self.tray_slots.len();
-        let overflow = total > MAX_TRAY_VISIBLE;
+        let overflow = self.has_tray_overflow();
         let mut tray_width = self.visible_tray as f32 * TRAY_SLOT;
         if overflow {
             tray_width += TRAY_OVERFLOW_SLOT;
@@ -1256,8 +1256,10 @@ impl Taskbar {
     fn draw_tray_highlight(&self, target: &ID2D1HwndRenderTarget) {
         if self.overflow_rect.right > self.overflow_rect.left {
             if let Some(muted) = &self.muted {
-                let glyph: Vec<u16> = "\u{22EF}".encode_utf16().collect();
-                let highlighted = self.hovered == Some(Hit::TrayOverflow);
+                // Windows 11 draws a chevron here, not an ellipsis.
+                let glyph: Vec<u16> = "\u{E70E}".encode_utf16().collect();
+                let highlighted =
+                    self.hovered == Some(Hit::TrayOverflow) || crate::overflow::is_open();
                 if highlighted {
                     if let Some(hover) = &self.hover {
                         let rounded = D2D1_ROUNDED_RECT {
@@ -1281,7 +1283,7 @@ impl Taskbar {
                 unsafe {
                     target.DrawText(
                         &glyph,
-                        &self.count_format,
+                        &self.glyph_format,
                         &self.overflow_rect,
                         brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -2688,7 +2690,15 @@ pub unsafe extern "system" fn wndproc(
                         }
                     }
                     Some(Hit::Tray(index)) => crate::tray::activate(index, false),
-                    Some(Hit::TrayOverflow) => taskbar.show_tray_menu(),
+                    Some(Hit::TrayOverflow) => {
+                        let anchor = taskbar.screen_rect(taskbar.overflow_rect);
+                        let dpi = crate::gfx::dpi_at(POINT {
+                            x: anchor.left + 1,
+                            y: anchor.top + 1,
+                        })
+                        .max(96.0) as u32;
+                        crate::overflow::toggle(anchor, taskbar.config.edge, dpi);
+                    }
                     Some(Hit::Notifications) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
