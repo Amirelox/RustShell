@@ -107,11 +107,19 @@ unsafe fn take_pwstr(pointer: windows::core::PWSTR) -> String {
 
 /// Resolves a `.lnk` to its target path.
 unsafe fn resolve(link: &Path) -> Option<String> {
-    let wide: Vec<u16> = link.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let wide: Vec<u16> = link
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
     let shell_link: IShellLinkW = item.cast().ok()?;
     let mut buffer = [0u16; 1024];
-    if shell_link.GetPath(&mut buffer, std::ptr::null_mut(), 0).is_err() {
+    if shell_link
+        .GetPath(&mut buffer, std::ptr::null_mut(), 0)
+        .is_err()
+    {
         return None;
     }
     let length = buffer.iter().position(|value| *value == 0).unwrap_or(0);
@@ -122,10 +130,14 @@ unsafe fn resolve(link: &Path) -> Option<String> {
 }
 
 unsafe fn display_name(link: &Path) -> String {
-    let wide: Vec<u16> = link.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
-    if let Ok(item) =
-        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
-    {        if let Ok(pointer) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+    let wide: Vec<u16> = link
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) {
+        if let Ok(pointer) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
             let name = take_pwstr(pointer);
             if !name.is_empty() {
                 return name;
@@ -221,7 +233,10 @@ mod tests {
 
     #[test]
     fn exe_name_is_lowercase_file_name() {
-        assert_eq!(exe_name("C:\\Program Files\\App\\App.EXE").as_deref(), Some("app.exe"));
+        assert_eq!(
+            exe_name("C:\\Program Files\\App\\App.EXE").as_deref(),
+            Some("app.exe")
+        );
         assert_eq!(exe_name("").as_deref(), None);
         assert_eq!(exe_name("   ").as_deref(), None);
     }
@@ -239,6 +254,9 @@ mod tests {
         let handler = handler_for("txt");
         assert!(handler.is_some(), "brak skojarzenia dla .txt");
         let handler = handler.unwrap().to_lowercase();
-        assert!(handler.ends_with(".exe"), "skojarzenie nie jest exe: {handler}");
+        assert!(
+            handler.ends_with(".exe"),
+            "skojarzenie nie jest exe: {handler}"
+        );
     }
 }

@@ -24,7 +24,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+};
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_TOP, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -115,7 +117,11 @@ const TILES: [(&str, &str, &str); 6] = [
     ("Wycisz", GLYPH_VOLUME, ""),
     ("Wi-Fi", GLYPH_WIFI, "ms-settings:network-wifi"),
     ("Bluetooth", GLYPH_BLUETOOTH, "ms-settings:bluetooth"),
-    ("Samolot", GLYPH_AIRPLANE, "ms-settings:network-airplanemode"),
+    (
+        "Samolot",
+        GLYPH_AIRPLANE,
+        "ms-settings:network-airplanemode",
+    ),
     ("Bateria", GLYPH_BATTERY, "ms-settings:batterysaver"),
     ("Ustawienia", GLYPH_SETTINGS, "ms-settings:"),
 ];
@@ -728,9 +734,7 @@ unsafe extern "system" fn wndproc(
                     } else {
                         let percent = percent_at(x, state.brightness_track(size));
                         if crate::audio::set_brightness(percent) {
-                            crate::trace::line(&format!(
-                                "quicksettings: brightness -> {percent}%"
-                            ));
+                            crate::trace::line(&format!("quicksettings: brightness -> {percent}%"));
                             state.brightness = Some(percent);
                         }
                     }

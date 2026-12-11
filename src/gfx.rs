@@ -78,7 +78,8 @@ pub unsafe fn work_area_at(point: POINT) -> windows::Win32::Foundation::RECT {
     }
 }
 
-pub fn factories() -> windows::core::Result<(ID2D1Factory, IDWriteFactory)> {    FACTORIES.with(|slot| {
+pub fn factories() -> windows::core::Result<(ID2D1Factory, IDWriteFactory)> {
+    FACTORIES.with(|slot| {
         if let Some((d2d, dwrite)) = slot.borrow().as_ref() {
             return Ok((d2d.clone(), dwrite.clone()));
         }

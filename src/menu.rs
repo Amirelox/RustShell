@@ -154,7 +154,8 @@ pub struct Menu {
     accent: Option<ID2D1SolidColorBrush>,
     format: IDWriteTextFormat,
     rows: Vec<Row>,
-    hovered: Option<usize>,    callback: Option<Box<dyn FnMut(usize)>>,
+    hovered: Option<usize>,
+    callback: Option<Box<dyn FnMut(usize)>>,
     tracking_mouse: bool,
     width: f32,
     height: f32,
@@ -288,8 +289,7 @@ impl Menu {
         }
 
         let icon_column = if has_icons { ICON_COLUMN } else { 0.0 };
-        let width =
-            (widest + TEXT_PADDING * 2.0 + icon_column).clamp(MIN_WIDTH, MAX_WIDTH);
+        let width = (widest + TEXT_PADDING * 2.0 + icon_column).clamp(MIN_WIDTH, MAX_WIDTH);
         for row in &mut rows {
             row.rect.right = PADDING + width;
         }
@@ -413,9 +413,7 @@ impl Menu {
                 continue;
             };
             let layout = D2D_RECT_F {
-                left: row.rect.left
-                    + TEXT_PADDING
-                    + if self.has_icons { ICON_COLUMN } else { 0.0 },
+                left: row.rect.left + TEXT_PADDING + if self.has_icons { ICON_COLUMN } else { 0.0 },
                 top: row.rect.top,
                 right: row.rect.right - TEXT_PADDING * 0.5,
                 bottom: row.rect.bottom,
@@ -452,17 +450,17 @@ impl Menu {
             };
             let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
             let x = ((row.rect.left + 9.0) * scale).round() as i32;
-            let y = (((row.rect.top + row.rect.bottom) * 0.5 - ICON_SIZE * 0.5) * scale).round()
-                as i32;
+            let y =
+                (((row.rect.top + row.rect.bottom) * 0.5 - ICON_SIZE * 0.5) * scale).round() as i32;
             let _ = DrawIconEx(hdc, x, y, icon, pixels, pixels, 0, None, DI_NORMAL);
         }
         let _ = gdi.ReleaseDC(None);
     }
 
     fn row_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|row| x >= row.rect.left && x < row.rect.right && y >= row.rect.top && y < row.rect.bottom)
+        self.rows.iter().position(|row| {
+            x >= row.rect.left && x < row.rect.right && y >= row.rect.top && y < row.rect.bottom
+        })
     }
 
     fn mouse_dips(&self, lparam: LPARAM) -> (f32, f32) {
@@ -494,12 +492,7 @@ pub unsafe fn close() {
 
 /// Shows `items` attached to `anchor` (screen pixels). `callback` receives the
 /// index of the chosen row.
-pub unsafe fn show(
-    anchor: RECT,
-    dpi: u32,
-    items: Vec<Item>,
-    callback: Box<dyn FnMut(usize)>,
-) {
+pub unsafe fn show(anchor: RECT, dpi: u32, items: Vec<Item>, callback: Box<dyn FnMut(usize)>) {
     // A previous menu may still hold the mouse capture.
     close();
     let hwnd = match ensure_window() {
@@ -628,9 +621,7 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEMOVE => {
             if let Some(menu) = state(hwnd) {
                 let (x, y) = menu.mouse_dips(lparam);
-                let hovered = menu
-                    .row_at(x, y)
-                    .filter(|index| menu.rows[*index].enabled);
+                let hovered = menu.row_at(x, y).filter(|index| menu.rows[*index].enabled);
                 if hovered != menu.hovered {
                     menu.hovered = hovered;
                     let _ = InvalidateRect(Some(hwnd), None, false);

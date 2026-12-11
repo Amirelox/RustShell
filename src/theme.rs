@@ -190,7 +190,8 @@ pub fn taskbar_centered() -> bool {
     read_dword(ADVANCED, "TaskbarAl").unwrap_or(1) != 0
 }
 
-pub fn set_override(dark: Option<bool>) {    OVERRIDE.store(
+pub fn set_override(dark: Option<bool>) {
+    OVERRIDE.store(
         match dark {
             Some(true) => 1,
             Some(false) => -1,

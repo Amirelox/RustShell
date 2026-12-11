@@ -7,7 +7,8 @@
 
 use std::cell::RefCell;
 
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
 thread_local! {
@@ -47,8 +48,7 @@ pub fn invalidate() {
 
 pub fn volume() -> Option<u32> {
     let endpoint = endpoint()?;
-    unsafe { endpoint.GetMasterVolumeLevelScalar().ok() }
-        .map(percent_from_scalar)
+    unsafe { endpoint.GetMasterVolumeLevelScalar().ok() }.map(percent_from_scalar)
 }
 
 pub fn muted() -> bool {
@@ -63,8 +63,14 @@ pub fn muted() -> bool {
 pub fn set_volume(percent: u32) {
     if let Some(endpoint) = endpoint() {
         unsafe {
-            let _ = endpoint.SetMasterVolumeLevelScalar(scalar_from_percent(percent), std::ptr::null());
-            if percent > 0 && endpoint.GetMute().map(|value| value.as_bool()).unwrap_or(false) {
+            let _ =
+                endpoint.SetMasterVolumeLevelScalar(scalar_from_percent(percent), std::ptr::null());
+            if percent > 0
+                && endpoint
+                    .GetMute()
+                    .map(|value| value.as_bool())
+                    .unwrap_or(false)
+            {
                 let _ = endpoint.SetMute(false, std::ptr::null());
             }
         }
@@ -74,7 +80,10 @@ pub fn set_volume(percent: u32) {
 pub fn toggle_mute() {
     if let Some(endpoint) = endpoint() {
         unsafe {
-            let muted = endpoint.GetMute().map(|value| value.as_bool()).unwrap_or(false);
+            let muted = endpoint
+                .GetMute()
+                .map(|value| value.as_bool())
+                .unwrap_or(false);
             let _ = endpoint.SetMute(!muted, std::ptr::null());
         }
     }
@@ -103,7 +112,8 @@ pub fn brightness() -> Option<u32> {
         if count == 0 {
             return None;
         }
-        let mut monitors = vec![windows::Win32::Devices::Display::PHYSICAL_MONITOR::default(); count as usize];
+        let mut monitors =
+            vec![windows::Win32::Devices::Display::PHYSICAL_MONITOR::default(); count as usize];
         windows::Win32::Devices::Display::GetPhysicalMonitorsFromHMONITOR(monitor, &mut monitors)
             .ok()?;
 
@@ -131,8 +141,10 @@ pub unsafe fn set_brightness(percent: u32) -> bool {
         windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
     );
     let mut count = 0u32;
-    if windows::Win32::Devices::Display::GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count)
-        .is_err()
+    if windows::Win32::Devices::Display::GetNumberOfPhysicalMonitorsFromHMONITOR(
+        monitor, &mut count,
+    )
+    .is_err()
         || count == 0
     {
         return false;
@@ -160,7 +172,8 @@ pub unsafe fn set_brightness(percent: u32) -> bool {
         {
             continue;
         }
-        let target = minimum as f32 + (maximum - minimum) as f32 * (percent.min(100) as f32 / 100.0);
+        let target =
+            minimum as f32 + (maximum - minimum) as f32 * (percent.min(100) as f32 / 100.0);
         if windows::Win32::Devices::Display::SetMonitorBrightness(
             physical.hPhysicalMonitor,
             target.round() as u32,
@@ -204,7 +217,11 @@ mod tests {
             assert_ne!(after, original.1, "SetMute nie zmienil stanu wyciszenia");
 
             crate::audio::toggle_mute();
-            assert_eq!(crate::audio::muted(), original.1, "stan nie wrocil do poczatkowego");
+            assert_eq!(
+                crate::audio::muted(),
+                original.1,
+                "stan nie wrocil do poczatkowego"
+            );
         }
     }
 

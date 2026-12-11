@@ -22,7 +22,11 @@ pub fn line(message: &str) {
         return;
     }
     let path = std::env::temp_dir().join("rustshell.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(file, "{message}");
     }
 }

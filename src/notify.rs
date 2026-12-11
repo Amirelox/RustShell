@@ -646,7 +646,10 @@ impl Panel {
 
         let grid_top = top + CALENDAR_HEADER;
         let cell_width = (right - left) / 7.0;
-        for (index, label) in ["Pn", "Wt", "Sr", "Cz", "Pt", "So", "Nd"].iter().enumerate() {
+        for (index, label) in ["Pn", "Wt", "Sr", "Cz", "Pt", "So", "Nd"]
+            .iter()
+            .enumerate()
+        {
             let glyphs: Vec<u16> = label.encode_utf16().collect();
             if let Some(brush) = &self.muted {
                 target.DrawText(
@@ -1079,10 +1082,7 @@ unsafe fn place_toast(hwnd: HWND) {
     let width = (TOAST_WIDTH * scale).round() as i32;
     let height = (TOAST_HEIGHT * scale).round() as i32;
 
-    let monitor = windows::Win32::Graphics::Gdi::MonitorFromPoint(
-        cursor,
-        MONITOR_DEFAULTTONEAREST,
-    );
+    let monitor = windows::Win32::Graphics::Gdi::MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -1098,7 +1098,10 @@ unsafe fn place_toast(hwnd: HWND) {
         }
     };
 
-    crate::trace::line(&format!("toast: scale={scale} cursor={},{} size={}x{}", cursor.x, cursor.y, width, height));
+    crate::trace::line(&format!(
+        "toast: scale={scale} cursor={},{} size={}x{}",
+        cursor.x, cursor.y, width, height
+    ));
     let margin = (16.0 * scale).round() as i32;
     let _ = SetWindowPos(
         hwnd,

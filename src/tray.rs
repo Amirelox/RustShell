@@ -118,13 +118,14 @@ const WM_CONTEXTMENU: u32 = 0x007B;
 
 /// Sends a click to the icon owner the same way the Windows shell does.
 pub unsafe fn activate(index: usize, right_button: bool) {
-    let (hwnd, uid, callback, version) = ICONS.with(|icons| {
-        icons
-            .borrow()
-            .get(index)
-            .map(|icon| (icon.hwnd, icon.uid, icon.callback, icon.version))
-    })
-    .unwrap_or((HWND::default(), 0, 0, 0));
+    let (hwnd, uid, callback, version) = ICONS
+        .with(|icons| {
+            icons
+                .borrow()
+                .get(index)
+                .map(|icon| (icon.hwnd, icon.uid, icon.callback, icon.version))
+        })
+        .unwrap_or((HWND::default(), 0, 0, 0));
 
     if callback == 0 || hwnd.is_invalid() {
         crate::trace::line(&format!(
@@ -144,7 +145,11 @@ pub unsafe fn activate(index: usize, right_button: bool) {
     if version >= NOTIFYICON_VERSION_4 {
         // v4 apps read the notification code from HIWORD(lParam); a real shell
         // sends NIN_SELECT for a left click and WM_CONTEXTMENU for the menu.
-        let code = if right_button { WM_CONTEXTMENU } else { NIN_SELECT };
+        let code = if right_button {
+            WM_CONTEXTMENU
+        } else {
+            NIN_SELECT
+        };
         let wparam = (uid & 0xFFFF) | ((cursor.x as u32 & 0xFFFF) << 16);
         let lparam = (cursor.y as u32 & 0xFFFF) | ((code & 0xFFFF) << 16);
         let _ = SendMessageTimeoutW(
@@ -164,7 +169,11 @@ pub unsafe fn activate(index: usize, right_button: bool) {
             let _ = NIN_KEYSELECT;
         }
     } else {
-        let button = if right_button { WM_RBUTTONUP } else { WM_LBUTTONUP };
+        let button = if right_button {
+            WM_RBUTTONUP
+        } else {
+            WM_LBUTTONUP
+        };
         let _ = SendMessageTimeoutW(
             hwnd,
             callback,
@@ -177,13 +186,15 @@ pub unsafe fn activate(index: usize, right_button: bool) {
     }
 }
 
-pub unsafe fn ensure_host() -> windows::core::Result<HWND> {    let existing = HOST_HWND.load(Ordering::Relaxed);
+pub unsafe fn ensure_host() -> windows::core::Result<HWND> {
+    let existing = HOST_HWND.load(Ordering::Relaxed);
     if existing != 0 {
         return Ok(HWND(existing as *mut _));
     }
 
     let instance = GetModuleHandleW(None)?;
-    if !CLASS_REGISTERED.swap(true, Ordering::Relaxed) {        let window_class = WNDCLASSW {
+    if !CLASS_REGISTERED.swap(true, Ordering::Relaxed) {
+        let window_class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: HINSTANCE(instance.0),
             lpszClassName: CLASS_NAME,
@@ -297,12 +308,19 @@ unsafe fn parse_notification(data: &COPYDATASTRUCT) -> Option<Notification> {
     };
 
     for narrow in [true, false] {
-        let (hwnd_offset, uid_offset, flags_offset, callback_offset, icon_offset, tip_offset, version_offset) =
-            if narrow {
-                (4, 8, 12, 16, 20, 24, 800)
-            } else {
-                (8, 16, 20, 24, 32, 40, 816)
-            };
+        let (
+            hwnd_offset,
+            uid_offset,
+            flags_offset,
+            callback_offset,
+            icon_offset,
+            tip_offset,
+            version_offset,
+        ) = if narrow {
+            (4, 8, 12, 16, 20, 24, 800)
+        } else {
+            (8, 16, 20, 24, 32, 40, 816)
+        };
         if size < header + tip_offset + 4 {
             continue;
         }
@@ -489,13 +507,13 @@ pub unsafe fn register_demo_icons(count: usize) {
 
     for index in 1..=count.max(1) {
         let mut data = demo_data(hwnd, index as u32);
-        let tip: Vec<u16> = format!("RustShell tray demo {index}").encode_utf16().collect();
+        let tip: Vec<u16> = format!("RustShell tray demo {index}")
+            .encode_utf16()
+            .collect();
         let length = tip.len().min(data.szTip.len() - 1);
         data.szTip[..length].copy_from_slice(&tip[..length]);
-        let _ = windows::Win32::UI::Shell::Shell_NotifyIconW(
-            windows::Win32::UI::Shell::NIM_ADD,
-            &data,
-        );
+        let _ =
+            windows::Win32::UI::Shell::Shell_NotifyIconW(windows::Win32::UI::Shell::NIM_ADD, &data);
     }
     crate::trace::line(&format!("tray: registered {count} demo icon(s)"));
 }
@@ -604,7 +622,8 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::atomic::AtomicUsize;
 
-    static LAST_MESSAGE: AtomicUsize = AtomicUsize::new(0);    static LAST_WPARAM: AtomicUsize = AtomicUsize::new(0);
+    static LAST_MESSAGE: AtomicUsize = AtomicUsize::new(0);
+    static LAST_WPARAM: AtomicUsize = AtomicUsize::new(0);
     static LAST_LPARAM: AtomicUsize = AtomicUsize::new(0);
     static TEST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 

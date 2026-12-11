@@ -218,9 +218,7 @@ pub unsafe fn show(label: &str) {
     let work = crate::gfx::work_area_at(cursor);
 
     let gap = (10.0 * scale).round() as i32;
-    let x = (cursor.x + gap)
-        .min(work.right - width)
-        .max(work.left);
+    let x = (cursor.x + gap).min(work.right - width).max(work.left);
     let y = (cursor.y - height - gap).max(work.top);
 
     let _ = SetWindowPos(

@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SystemParametersInfoW,
+    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
 };
 
 const DESKTOP_KEY: windows::core::PCWSTR = windows::core::w!("Control Panel\\Desktop");
@@ -45,9 +45,7 @@ pub fn verdict(configured: Option<&str>, exists: impl Fn(&str) -> bool) -> Verdi
     if exists(path) {
         Verdict::Ok
     } else {
-        Verdict::Broken {
-            fallback: None,
-        }
+        Verdict::Broken { fallback: None }
     }
 }
 
@@ -93,9 +91,9 @@ pub fn apply(path: &str) -> bool {
 pub fn describe(status: &Status) -> String {
     match (&status.verdict, &status.configured) {
         (Verdict::Broken { fallback }, Some(path)) => match fallback {
-            Some(candidate) => format!(
-                "tapeta nie istnieje: {path} (kandydat do naprawy: {candidate})"
-            ),
+            Some(candidate) => {
+                format!("tapeta nie istnieje: {path} (kandydat do naprawy: {candidate})")
+            }
             None => format!("tapeta nie istnieje: {path} (brak kopii w historii)"),
         },
         _ => "tapeta OK".to_string(),

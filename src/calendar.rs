@@ -42,7 +42,8 @@ const WEEKDAY_ROW: f32 = 22.0;
 const CELL_WIDTH: f32 = (WIDTH - PADDING * 2.0) / 7.0;
 const CELL_HEIGHT: f32 = 36.0;
 const ROWS: usize = 6;
-const GRID_TOP: f32 = PADDING + TIME_HEIGHT + DATE_HEIGHT + GAP + 1.0 + GAP + MONTH_ROW + WEEKDAY_ROW;
+const GRID_TOP: f32 =
+    PADDING + TIME_HEIGHT + DATE_HEIGHT + GAP + 1.0 + GAP + MONTH_ROW + WEEKDAY_ROW;
 const HEIGHT: f32 = GRID_TOP + ROWS as f32 * CELL_HEIGHT + PADDING;
 const TIMER_ID: usize = 1;
 const CLOSE_GUARD_MILLIS: u64 = 300;
@@ -276,7 +277,8 @@ impl Calendar {
         })
     }
 
-    unsafe fn ensure_target(&mut self) -> windows::core::Result<()> {        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+    unsafe fn ensure_target(&mut self) -> windows::core::Result<()> {
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
         let mut client = RECT::default();
         GetClientRect(self.hwnd, &mut client)?;
         let width = (client.right - client.left).max(1) as u32;
@@ -374,7 +376,11 @@ impl Calendar {
             );
         }
 
-        let weekday_index = weekday(days_from_civil(self.today.year, self.today.month, self.today.day));
+        let weekday_index = weekday(days_from_civil(
+            self.today.year,
+            self.today.month,
+            self.today.day,
+        ));
         let date_label: Vec<u16> = format!(
             "{}, {} {} {}",
             WEEKDAYS[weekday_index],
@@ -455,7 +461,8 @@ impl Calendar {
         let first = days_from_civil(self.view.year, self.view.month, 1);
         let offset = weekday(first) as u32;
         let total = days_in_month(self.view.year, self.view.month);
-        let is_current_month = self.view.year == self.today.year && self.view.month == self.today.month;
+        let is_current_month =
+            self.view.year == self.today.year && self.view.month == self.today.month;
 
         for slot in 0..ROWS as u32 * 7 {
             let day = slot as i32 - offset as i32 + 1;
@@ -880,10 +887,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            crate::trace::line(&format!(
-                "calendar LBUTTONUP {:?}",
-                lparam.0
-            ));
+            crate::trace::line(&format!("calendar LBUTTONUP {:?}", lparam.0));
             if let Some(calendar) = state(hwnd) {
                 let (x, y) = calendar.mouse_dips(lparam);
                 if contains(prev_rect(), x, y) {

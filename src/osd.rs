@@ -333,7 +333,8 @@ impl Osd {
             target.FillRoundedRectangle(&rounded, track);
         }
 
-        let fill_width = (track_rect.right - track_rect.left) * self.percent.min(100) as f32 / 100.0;
+        let fill_width =
+            (track_rect.right - track_rect.left) * self.percent.min(100) as f32 / 100.0;
         if fill_width > 0.5 {
             let brush = if muted {
                 self.warn.as_ref()

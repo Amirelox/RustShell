@@ -15,9 +15,8 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties,
+    DWM_THUMBNAIL_PROPERTIES, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmRegisterThumbnail,
+    DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -213,9 +212,8 @@ impl Previews {
             return;
         }
         let width = CARD_WIDTH * count as f32 + CARD_GAP * (count - 1) as f32;
-        let mut x = PADDING + ((CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32)
-            - width)
-            * 0.5;
+        let mut x = PADDING
+            + ((CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32) - width) * 0.5;
         for card in &mut self.cards {
             card.rect = D2D_RECT_F {
                 left: x,
@@ -240,9 +238,7 @@ impl Previews {
                 bottom: ((card.rect.bottom - TITLE_HEIGHT) * scale).round() as i32,
             };
             let properties = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
                 rcDestination: destination,
                 rcSource: RECT::default(),
                 opacity: 255,
@@ -359,9 +355,8 @@ pub unsafe fn show(anchor: RECT, dpi: u32, edge: u32, windows: &[(HWND, String)]
     }
 
     let scale = dpi.max(96) as f32 / 96.0;
-    let width = (CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32
-        + PADDING * 2.0)
-        * scale;
+    let width =
+        (CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32 + PADDING * 2.0) * scale;
     let height = (CARD_HEIGHT + PADDING * 2.0) * scale;
 
     let Some(state) = state(hwnd) else {

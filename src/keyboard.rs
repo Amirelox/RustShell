@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
-    VK_1, VK_B, VK_T,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_1,
+    VK_B, VK_T,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -66,12 +66,23 @@ pub unsafe fn install() -> windows::core::Result<()> {
     WINDOW_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
     let mut registered = Vec::new();
-    if RegisterHotKey(Some(hwnd), HOTKEY_FOCUS_TASKBAR, MOD_WIN | MOD_NOREPEAT, VK_T.0 as u32)
-        .is_ok()
+    if RegisterHotKey(
+        Some(hwnd),
+        HOTKEY_FOCUS_TASKBAR,
+        MOD_WIN | MOD_NOREPEAT,
+        VK_T.0 as u32,
+    )
+    .is_ok()
     {
         registered.push("Win+T");
     }
-    if RegisterHotKey(Some(hwnd), HOTKEY_FOCUS_TRAY, MOD_WIN | MOD_NOREPEAT, VK_B.0 as u32).is_ok()
+    if RegisterHotKey(
+        Some(hwnd),
+        HOTKEY_FOCUS_TRAY,
+        MOD_WIN | MOD_NOREPEAT,
+        VK_B.0 as u32,
+    )
+    .is_ok()
     {
         registered.push("Win+B");
     }

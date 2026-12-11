@@ -248,10 +248,8 @@ impl TaskView {
 
         let available_width = size.width - PADDING * 2.0;
         let available_height = size.height - PADDING * 2.0 - 40.0;
-        let mut card_width =
-            (available_width - GAP * (columns - 1) as f32) / columns as f32;
-        let mut card_height =
-            (available_height - GAP * (rows - 1) as f32) / rows as f32;
+        let mut card_width = (available_width - GAP * (columns - 1) as f32) / columns as f32;
+        let mut card_height = (available_height - GAP * (rows - 1) as f32) / rows as f32;
 
         // Keep the image area roughly 16:10 and leave room for the title.
         if card_height > card_width * 0.72 {
@@ -293,9 +291,7 @@ impl TaskView {
                 bottom: ((card.rect.bottom - CARD_TITLE) * scale).round() as i32,
             };
             let properties = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
                 rcDestination: destination,
                 rcSource: RECT::default(),
                 opacity: 255,
@@ -805,10 +801,7 @@ unsafe extern "system" fn wndproc(
     }
 }
 
-unsafe fn format(
-    factory: &IDWriteFactory,
-    size: f32,
-) -> windows::core::Result<IDWriteTextFormat> {
+unsafe fn format(factory: &IDWriteFactory, size: f32) -> windows::core::Result<IDWriteTextFormat> {
     let format = factory
         .CreateTextFormat(
             FONT_PRIMARY,

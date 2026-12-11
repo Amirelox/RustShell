@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongW, LWA_ALPHA, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW, WS_EX_LAYERED, KillTimer,
+    GWL_EXSTYLE, GetWindowLongW, KillTimer, LWA_ALPHA, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
+    SystemParametersInfoW, WS_EX_LAYERED,
 };
 
 const ANIMATION_TIMER: usize = 9;
@@ -43,7 +43,8 @@ pub fn fade_in(hwnd: HWND) {
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED.0) as i32);
-        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
+        let _ =
+            SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
         SLOT.store(0, Ordering::Relaxed);
         let _ = SetTimer(Some(hwnd), ANIMATION_TIMER, STEP_MS, None);
     }
@@ -62,7 +63,12 @@ pub unsafe fn tick(hwnd: HWND, timer: usize) -> bool {
     }
     let step = SLOT.fetch_add(1, Ordering::Relaxed) + 1;
     let alpha = ((step * 255) / STEPS).clamp(0, 255) as u8;
-    let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), alpha, LWA_ALPHA);
+    let _ = SetLayeredWindowAttributes(
+        hwnd,
+        windows::Win32::Foundation::COLORREF(0),
+        alpha,
+        LWA_ALPHA,
+    );
     if step >= STEPS {
         let _ = KillTimer(Some(hwnd), ANIMATION_TIMER);
         // Layer style stays; alpha is fully opaque so rendering is unchanged.
@@ -75,7 +81,12 @@ pub unsafe fn tick(hwnd: HWND, timer: usize) -> bool {
 pub unsafe fn finish(hwnd: HWND) {
     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     if style & WS_EX_LAYERED.0 != 0 {
-        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            255,
+            LWA_ALPHA,
+        );
     }
     let _ = WPARAM(0);
     let _ = LPARAM(0);
