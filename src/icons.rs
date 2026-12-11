@@ -18,6 +18,9 @@ use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetF
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
+/// Pixel size requested when extracting an icon from an executable image.
+const ICON_PIXELS: i32 = 32;
+
 thread_local! {
     static CACHE: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new());
 }
@@ -41,7 +44,7 @@ pub unsafe fn for_window(hwnd: HWND, key: &str) -> Option<HICON> {
     generic_icon()
 }
 
-#[cfg(test)]
+/// Icon of a file only, used for pinned apps that have no window yet.
 pub unsafe fn for_file(key: &str) -> Option<HICON> {
     if let Some(icon) = CACHE.with(|cache| cache.borrow().get(key).copied()) {
         return Some(icon);
@@ -49,6 +52,12 @@ pub unsafe fn for_file(key: &str) -> Option<HICON> {
     let icon = file_icon(key)?;
     CACHE.with(|cache| cache.borrow_mut().insert(key.to_string(), icon));
     Some(icon)
+}
+
+/// Icon for a pinned app: file icon, else the generic application icon so the
+/// button is never blank (packaged apps often hide their executable icon).
+pub unsafe fn for_pinned(key: &str) -> Option<HICON> {
+    for_file(key).or_else(generic_icon)
 }
 
 #[cfg(test)]
@@ -101,7 +110,28 @@ unsafe fn file_icon(key: &str) -> Option<HICON> {
     if result != 0 && !info.hIcon.0.is_null() {
         return Some(info.hIcon);
     }
-    None
+
+    // Packaged apps (WindowsApps) often refuse the shell lookup; read the icon
+    // straight out of the image instead.
+    if !key.to_lowercase().ends_with(".exe") {
+        return None;
+    }
+    let mut name = [0u16; 260];
+    for (slot, unit) in wide.iter().take(name.len() - 1).enumerate() {
+        name[slot] = *unit;
+    }
+    let mut icons = [HICON::default(); 1];
+    let mut id = 0u32;
+    let extracted = PrivateExtractIconsW(
+        &name,
+        0,
+        ICON_PIXELS,
+        ICON_PIXELS,
+        Some(&mut icons[..]),
+        Some(&mut id),
+        0,
+    );
+    (extracted != 0 && extracted != u32::MAX && !icons[0].0.is_null()).then_some(icons[0])
 }
 
 fn generic_icon() -> Option<HICON> {

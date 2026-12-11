@@ -1,14 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anim;
 mod audio;
 mod calendar;
 mod gfx;
 mod icons;
-mod anim;
 mod jumplist;
 mod keyboard;
 mod launcher;
 mod menu;
+mod names;
 mod notify;
 mod osd;
 mod pins;
@@ -18,10 +19,10 @@ mod taskbar;
 mod taskview;
 mod theme;
 mod tokens;
-mod wallpaper;
 mod tooltip;
 mod trace;
 mod tray;
+mod wallpaper;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};

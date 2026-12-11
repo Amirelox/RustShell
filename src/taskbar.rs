@@ -164,6 +164,12 @@ struct TaskGroup {
     windows: Vec<GroupWindow>,
     last_active: HWND,
     rect: D2D_RECT_F,
+    /// True when the app is pinned to the bar, so it stays without windows.
+    pinned: bool,
+    /// Executable behind the group, used to launch a pinned app.
+    launch: Option<String>,
+    /// Icon of a pinned app that has no window to ask.
+    pinned_icon: Option<HICON>,
 }
 
 impl TaskGroup {
@@ -242,10 +248,16 @@ pub struct Taskbar {
     applied_rect: Option<RECT>,
     hover_started: Option<(usize, u64)>,
     dragging: Option<usize>,
+    /// Where the press that may become a drag started, in DIP.
+    drag_origin: Option<(f32, f32)>,
     drag_target: Option<usize>,
     focused: Option<usize>,
     autohide: bool,
     hidden: bool,
+    /// Start-menu store also holds the taskbar pins, so one file is enough.
+    pins: std::rc::Rc<std::cell::RefCell<crate::pins::Pins>>,
+    /// Revision of the pin store the cached copy came from.
+    pins_revision: u64,
 }
 
 impl Taskbar {
@@ -309,10 +321,13 @@ impl Taskbar {
             applied_rect: None,
             hover_started: None,
             dragging: None,
+            drag_origin: None,
             drag_target: None,
             focused: None,
             autohide: config.auto_hide,
             hidden: false,
+            pins: std::rc::Rc::new(std::cell::RefCell::new(crate::pins::Pins::load())),
+            pins_revision: crate::pins::revision(),
         })
     }
 
@@ -564,6 +579,13 @@ impl Taskbar {
 
         let foreground = GetForegroundWindow();
         let mut changed = false;
+        // The Start menu writes the same store; pick up its changes here.
+        let revision = crate::pins::revision();
+        if revision != self.pins_revision {
+            self.pins_revision = revision;
+            self.pins = std::rc::Rc::new(std::cell::RefCell::new(crate::pins::Pins::load()));
+            changed = true;
+        }
         let mut pending = context.items;
         let mut next: Vec<TaskGroup> = Vec::new();
 
@@ -582,12 +604,12 @@ impl Taskbar {
                     changed = true;
                 }
             }
-            if windows.is_empty() {
+            if windows.is_empty() && !group.pinned {
                 changed = true;
                 continue;
             }
             let mut last_active = group.last_active;
-            if !windows.iter().any(|window| window.hwnd == last_active) {
+            if !windows.is_empty() && !windows.iter().any(|window| window.hwnd == last_active) {
                 last_active = windows[0].hwnd;
                 changed = true;
             }
@@ -596,6 +618,9 @@ impl Taskbar {
                 windows,
                 last_active,
                 rect: group.rect,
+                pinned: group.pinned,
+                launch: group.launch.clone(),
+                pinned_icon: group.pinned_icon,
             });
         }
 
@@ -606,14 +631,63 @@ impl Taskbar {
             if let Some(group) = next.iter_mut().find(|group| group.key == key) {
                 group.windows.push(window);
             } else {
+                let pinned = self.pins.borrow().is_taskbar_pinned(&key);
+                let pinned_icon = pinned.then(|| crate::icons::for_file(&key)).flatten();
                 next.push(TaskGroup {
-                    key,
+                    key: key.clone(),
                     windows: vec![window],
                     last_active: hwnd,
                     rect: D2D_RECT_F::default(),
+                    pinned,
+                    launch: Some(key),
+                    pinned_icon,
                 });
             }
         }
+
+        // Pinned apps stay on the bar even without windows, and they define the
+        // order: pinned first (as saved), then running apps by first appearance.
+        // Empty pinned groups are rebuilt below so that a window that appeared
+        // since the last refresh wins over its placeholder.
+        let pins = self.pins.borrow();
+        next.retain(|group| !(group.pinned && group.windows.is_empty()));
+        for entry in &pins.taskbar {
+            let key = entry.path.to_lowercase();
+            let existing = next
+                .iter_mut()
+                .find(|group| crate::pins::same_app(&group.key, &entry.path));
+            match existing {
+                Some(group) => {
+                    group.pinned = true;
+                    group.launch.get_or_insert(entry.path.clone());
+                }
+                None => {
+                    let icon = crate::icons::for_pinned(&key);
+                    changed = true;
+                    next.push(TaskGroup {
+                        key,
+                        windows: Vec::new(),
+                        last_active: HWND::default(),
+                        rect: D2D_RECT_F::default(),
+                        pinned: true,
+                        launch: Some(entry.path.clone()),
+                        pinned_icon: icon,
+                    });
+                }
+            }
+        }
+
+        // Drop pins removed while we were running, then sort pinned groups to the
+        // saved order at the front of the list.
+        let pin_order: Vec<String> = pins.taskbar.iter().map(|e| e.path.clone()).collect();
+        drop(pins);
+        let pin_slot = |key: &str| {
+            pin_order
+                .iter()
+                .position(|path| crate::pins::same_app(key, path))
+        };
+        next.retain(|group| !group.pinned || pin_slot(&group.key).is_some());
+        next.sort_by_key(|group| pin_slot(&group.key).unwrap_or(usize::MAX));
 
         for group in &mut next {
             if group.contains(foreground) && group.last_active != foreground {
@@ -621,6 +695,14 @@ impl Taskbar {
                 changed = true;
             }
             let index = group.display_index(foreground);
+            if group.windows.is_empty() {
+                // Pinned only: fetch the executable icon once.
+                if group.pinned_icon.is_none() {
+                    group.pinned_icon = crate::icons::for_pinned(&group.key);
+                    changed |= group.pinned_icon.is_some();
+                }
+                continue;
+            }
             if group.windows[index].icon.is_none() {
                 group.windows[index].icon =
                     crate::icons::for_window(group.windows[index].hwnd, &group.key);
@@ -646,7 +728,9 @@ impl Taskbar {
                 self.hovered = None;
             }
         }
-        if self.hovered == Some(Hit::TrayOverflow) && crate::tray::visible_count() <= MAX_TRAY_VISIBLE {
+        if self.hovered == Some(Hit::TrayOverflow)
+            && crate::tray::visible_count() <= MAX_TRAY_VISIBLE
+        {
             self.hovered = None;
         }
 
@@ -822,6 +906,9 @@ impl Taskbar {
             } else {
                 self.muted.as_ref()
             };
+            if group.windows.is_empty() {
+                continue;
+            }
             if let Some(brush) = brush {
                 let center = (group.rect.left + group.rect.right) * 0.5;
                 let baseline = size.height - crate::tokens::INDICATOR_BOTTOM;
@@ -1020,8 +1107,12 @@ impl Taskbar {
             if group.rect.right <= group.rect.left {
                 continue;
             }
-            let display = &group.windows[group.display_index(self.foreground)];
-            let Some(icon) = display.icon else {
+            let icon = if group.windows.is_empty() {
+                group.pinned_icon
+            } else {
+                group.windows[group.display_index(self.foreground)].icon
+            };
+            let Some(icon) = icon else {
                 continue;
             };
             let pixels = (ICON_SIZE * scale).round().max(1.0) as i32;
@@ -1257,8 +1348,7 @@ impl Taskbar {
         if self.clock_rect.right > self.clock_rect.left && contains(self.clock_rect, x, y) {
             return Some(Hit::Clock);
         }
-        if self.overflow_rect.right > self.overflow_rect.left
-            && contains(self.overflow_rect, x, y)
+        if self.overflow_rect.right > self.overflow_rect.left && contains(self.overflow_rect, x, y)
         {
             return Some(Hit::TrayOverflow);
         }
@@ -1270,8 +1360,7 @@ impl Taskbar {
         {
             return Some(Hit::QuickSettings);
         }
-        if self.taskview_rect.right > self.taskview_rect.left
-            && contains(self.taskview_rect, x, y)
+        if self.taskview_rect.right > self.taskview_rect.left && contains(self.taskview_rect, x, y)
         {
             return Some(Hit::TaskView);
         }
@@ -1403,9 +1492,52 @@ impl Taskbar {
         items.push(crate::menu::Item::new(close_label).with_separator());
         actions.push(GroupAction::CloseAll);
 
+        let pin_key = group.key.clone();
+        let pin_name = crate::names::app_name(&pin_key);
+        let pin_icon = group
+            .windows
+            .get(group.display_index(foreground))
+            .and_then(|window| window.icon)
+            .or(group.pinned_icon);
+        let pinnable = pin_key.to_lowercase().ends_with(".exe");
+        let pinned = self.pins.borrow().is_taskbar_pinned(&pin_key);
+        let pin_label = if !pinnable {
+            "Przypnij do paska zadań (tylko aplikacje klasyczne)"
+        } else if pinned {
+            "Odepnij od paska zadań"
+        } else {
+            "Przypnij do paska zadań"
+        };
+        let pin_item = match pin_icon {
+            Some(icon) => crate::menu::Item::with_icon(pin_label, icon),
+            None => crate::menu::Item::new(pin_label),
+        };
+        if pinnable {
+            items.push(pin_item);
+            actions.push(GroupAction::TogglePin);
+        } else {
+            items.push(crate::menu::Item::disabled(pin_label));
+            actions.push(GroupAction::None);
+        }
+
         let targets: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
+        let shared = self.pins.clone();
         let callback = Box::new(move |chosen: usize| {
             if let Some(action) = actions.get(chosen) {
+                if matches!(action, GroupAction::TogglePin) {
+                    let mut store = shared.borrow_mut();
+                    let pinned_now = if store.is_taskbar_pinned(&pin_key) {
+                        store.unpin_taskbar(&pin_key);
+                        false
+                    } else {
+                        store.pin_taskbar(&pin_name, &pin_key);
+                        true
+                    };
+                    drop(store);
+                    crate::trace::line(&format!("taskbar: pin {pin_key} = {pinned_now}"));
+                    unsafe { refresh_bars() };
+                    return;
+                }
                 unsafe { run_group_action(action.clone(), &targets) };
             }
         });
@@ -1448,6 +1580,12 @@ impl Taskbar {
         };
         let members: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
         if members.is_empty() {
+            // A pinned app with no window: launch it, like Windows does.
+            if let Some(target) = group.launch.clone() {
+                if target.to_lowercase().ends_with(".exe") {
+                    launch(&target);
+                }
+            }
             return;
         }
 
@@ -1482,7 +1620,14 @@ impl Taskbar {
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or(0);
         match index {
-            Some(index) if self.groups.get(index).map(|group| group.windows.len()).unwrap_or(0) > 1 => {
+            Some(index)
+                if self
+                    .groups
+                    .get(index)
+                    .map(|group| group.windows.len())
+                    .unwrap_or(0)
+                    > 1 =>
+            {
                 self.hover_started = Some((index, now));
                 unsafe {
                     let _ = SetTimer(Some(self.hwnd), PREVIEW_TIMER, PREVIEW_DELAY_MS, None);
@@ -1550,7 +1695,19 @@ impl Taskbar {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
-        crate::trace::line(&format!("taskbar: new instance of {key} -> {}", result.0 as isize));
+        crate::trace::line(&format!(
+            "taskbar: new instance of {key} -> {}",
+            result.0 as isize
+        ));
+    }
+
+    /// True once the pointer left the click slop of the press that started a drag.
+    fn drag_moved(&self, x: f32, y: f32) -> bool {
+        const SLOP: f32 = 4.0;
+        match self.drag_origin {
+            Some((ox, oy)) => (x - ox).abs() >= SLOP || (y - oy).abs() >= SLOP,
+            None => false,
+        }
     }
 
     /// Moves a dragged group to `target` and persists the new order.
@@ -1560,10 +1717,18 @@ impl Taskbar {
                 let group = self.groups.remove(from);
                 self.groups.insert(to, group);
                 crate::trace::line(&format!("taskbar: group moved {from} -> {to}"));
+                let order: Vec<String> = self
+                    .groups
+                    .iter()
+                    .filter(|group| group.pinned)
+                    .map(|group| group.key.clone())
+                    .collect();
+                self.pins.borrow_mut().set_taskbar_order(&order);
             }
         }
         self.dragging = None;
         self.drag_target = None;
+        self.drag_origin = None;
     }
 
     /// Slides the bar out of the screen edge (auto-hide) or back in.
@@ -1585,11 +1750,7 @@ impl Taskbar {
                 target.bottom = target.top + height;
             }
             _ => {
-                target.top = if hidden {
-                    rect.bottom - peek
-                } else {
-                    rect.top
-                };
+                target.top = if hidden { rect.bottom - peek } else { rect.top };
                 target.bottom = target.top + height;
             }
         }
@@ -1633,8 +1794,7 @@ impl Taskbar {
             ABE_TOP => point.y <= edge + 2,
             _ => point.y >= edge - 2,
         };
-        let inside_monitor =
-            point.x >= info.rcMonitor.left && point.x < info.rcMonitor.right;
+        let inside_monitor = point.x >= info.rcMonitor.left && point.x < info.rcMonitor.right;
 
         if self.hidden && near_edge && inside_monitor {
             self.set_hidden(false);
@@ -1644,7 +1804,8 @@ impl Taskbar {
         }
     }
 
-    fn refresh_clock(&mut self) -> bool {        let clock = current_clock();
+    fn refresh_clock(&mut self) -> bool {
+        let clock = current_clock();
         let date = current_date();
         let changed = clock != self.last_clock || date != self.last_date;
         self.last_clock = clock;
@@ -1655,76 +1816,76 @@ impl Taskbar {
     /// Keyboard navigation: `Left`/`Right` walk the items, `Enter` activates,
     /// `Escape` leaves navigation mode.
     unsafe fn handle_key(&mut self, key: u16) -> bool {
-    let items = self.groups.len() + 4; // groups + tray + notifications + quick settings + task view
-    match key {
-        k if k == VK_ESCAPE.0 => {
-            let had_focus = self.focused.is_some();
-            self.focused = None;
-            let _ = SetFocus(None);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            had_focus
-        }
-        k if k == VK_LEFT.0 => {
-            self.focused = Some(match self.focused {
-                Some(0) | None => items - 1,
-                Some(index) => index - 1,
-            });
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            true
-        }
-        k if k == VK_RIGHT.0 => {
-            self.focused = Some(match self.focused {
-                Some(index) if index + 1 < items => index + 1,
-                _ => 0,
-            });
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            true
-        }
-        k if k == VK_RETURN.0 || k == VK_SPACE.0 => {
-            match self.focused {
-                Some(index) if index < self.groups.len() => self.activate_group(index),
-                _ => {}
+        let items = self.groups.len() + 4; // groups + tray + notifications + quick settings + task view
+        match key {
+            k if k == VK_ESCAPE.0 => {
+                let had_focus = self.focused.is_some();
+                self.focused = None;
+                let _ = SetFocus(None);
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                had_focus
             }
-            true
-        }
-        k if k == VK_APPS.0 || (k == VK_F10.0 && GetKeyState(VK_SHIFT.0 as i32) < 0) => {
-            if let Some(Hit::Group(index)) = self.hovered {
-                self.show_group_menu(index);
+            k if k == VK_LEFT.0 => {
+                self.focused = Some(match self.focused {
+                    Some(0) | None => items - 1,
+                    Some(index) => index - 1,
+                });
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                true
             }
-            true
+            k if k == VK_RIGHT.0 => {
+                self.focused = Some(match self.focused {
+                    Some(index) if index + 1 < items => index + 1,
+                    _ => 0,
+                });
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                true
+            }
+            k if k == VK_RETURN.0 || k == VK_SPACE.0 => {
+                match self.focused {
+                    Some(index) if index < self.groups.len() => self.activate_group(index),
+                    _ => {}
+                }
+                true
+            }
+            k if k == VK_APPS.0 || (k == VK_F10.0 && GetKeyState(VK_SHIFT.0 as i32) < 0) => {
+                if let Some(Hit::Group(index)) = self.hovered {
+                    self.show_group_menu(index);
+                }
+                true
+            }
+            _ => false,
         }
-        _ => false,
-    }
     }
 
     fn draw_focus(&self, target: &ID2D1HwndRenderTarget) {
-    let Some(index) = self.focused else {
-        return;
-    };
-    let Some(brush) = &self.accent else {
-        return;
-    };
-    let rect = if index < self.groups.len() {
-        self.groups[index].rect
-    } else {
-        self.tray_rect
-    };
-    if rect.right <= rect.left {
-        return;
-    }
-    unsafe {
-        let rounded = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rect.left + 1.0,
-                top: rect.top + 2.0,
-                right: rect.right - 1.0,
-                bottom: rect.bottom - 2.0,
-            },
-            radiusX: 4.0,
-            radiusY: 4.0,
+        let Some(index) = self.focused else {
+            return;
         };
-        target.DrawRoundedRectangle(&rounded, brush, 1.5, None);
-    }
+        let Some(brush) = &self.accent else {
+            return;
+        };
+        let rect = if index < self.groups.len() {
+            self.groups[index].rect
+        } else {
+            self.tray_rect
+        };
+        if rect.right <= rect.left {
+            return;
+        }
+        unsafe {
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.left + 1.0,
+                    top: rect.top + 2.0,
+                    right: rect.right - 1.0,
+                    bottom: rect.bottom - 2.0,
+                },
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            target.DrawRoundedRectangle(&rounded, brush, 1.5, None);
+        }
     }
 }
 
@@ -1827,7 +1988,8 @@ unsafe fn remove_hooks() {
     }
 }
 
-pub unsafe fn enumerate_monitors() -> Vec<HMONITOR> {    let mut monitors: Vec<HMONITOR> = Vec::new();
+pub unsafe fn enumerate_monitors() -> Vec<HMONITOR> {
+    let mut monitors: Vec<HMONITOR> = Vec::new();
     let result = EnumDisplayMonitors(
         None,
         None,
@@ -1847,7 +2009,8 @@ unsafe fn monitor_dpi(monitor: HMONITOR) -> f32 {
     crate::gfx::monitor_dpi(monitor)
 }
 
-unsafe extern "system" fn collect_monitor(    monitor: HMONITOR,
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
     _hdc: HDC,
     _rect: *mut RECT,
     lparam: LPARAM,
@@ -2077,11 +2240,12 @@ enum GroupAction {
     MinimizeAll,
     RestoreAll,
     CloseAll,
+    TogglePin,
 }
 
 unsafe fn run_group_action(action: GroupAction, targets: &[HWND]) {
     match action {
-        GroupAction::None => {}
+        GroupAction::None | GroupAction::TogglePin => {}
         GroupAction::Open(path) => {
             crate::jumplist::open(&path);
         }
@@ -2115,8 +2279,23 @@ fn truncate(text: &str, limit: usize) -> String {
     shortened
 }
 
+/// Launches an executable for a pinned app that has no window yet.
+unsafe fn launch(path: &str) {
+    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    let result = ShellExecuteW(
+        None,
+        w!("open"),
+        PCWSTR(wide.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        SW_SHOWNORMAL,
+    );
+    crate::trace::line(&format!("taskbar: launch {path} -> {}", result.0 as isize));
+}
+
 /// Re-enumerates windows on every bar.
-pub unsafe fn refresh_bars() {    let targets: Vec<isize> =
+pub unsafe fn refresh_bars() {
+    let targets: Vec<isize> =
         BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
     for target in targets {
         let _ = PostMessageW(
@@ -2161,11 +2340,7 @@ pub unsafe fn focus_bar(tray: bool) {
     SwitchToThisWindow(hwnd, true);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
-    taskbar.focused = Some(if tray {
-        taskbar.groups.len()
-    } else {
-        0
-    });
+    taskbar.focused = Some(if tray { taskbar.groups.len() } else { 0 });
     let _ = InvalidateRect(Some(hwnd), None, false);
     crate::trace::line(&format!("keyboard: focus bar tray={tray}"));
 }
@@ -2289,7 +2464,8 @@ unsafe fn glyph_text_format(
     Ok(format)
 }
 
-unsafe fn text_format(    factory: &IDWriteFactory,
+unsafe fn text_format(
+    factory: &IDWriteFactory,
     size: f32,
     alignment: DWRITE_TEXT_ALIGNMENT,
 ) -> windows::core::Result<IDWriteTextFormat> {
@@ -2399,6 +2575,10 @@ pub unsafe extern "system" fn wndproc(
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
                 if taskbar.dragging.is_some() {
+                    // A press only becomes a drag after the pointer really moves.
+                    if !taskbar.drag_moved(x, y) {
+                        return LRESULT(0);
+                    }
                     if let Some(Hit::Group(index)) = taskbar.hit_test(x, y) {
                         if taskbar.drag_target != Some(index) {
                             taskbar.drag_target = Some(index);
@@ -2461,6 +2641,7 @@ pub unsafe extern "system" fn wndproc(
                 if let Some(Hit::Group(index)) = taskbar.hit_test(x, y) {
                     taskbar.dragging = Some(index);
                     taskbar.drag_target = Some(index);
+                    taskbar.drag_origin = Some((x, y));
                     let _ = SetCapture(hwnd);
                 }
             }
@@ -2471,12 +2652,18 @@ pub unsafe extern "system" fn wndproc(
                 let (x, y) = taskbar.mouse_dips(lparam);
                 let hit = taskbar.hit_test(x, y);
                 crate::trace::line(&format!("click {x},{y} -> {hit:?}"));
+                // Mouse input ends keyboard navigation, so drop the focus ring.
+                taskbar.focused = None;
 
                 if taskbar.dragging.take().is_some() {
                     let _ = ReleaseCapture();
+                    let dragged = taskbar.drag_moved(x, y);
                     taskbar.finish_drag();
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
+                    if dragged {
+                        return LRESULT(0);
+                    }
+                    // A plain click keeps the normal activation path below.
                 }
                 taskbar.schedule_preview(None);
 
@@ -2492,7 +2679,9 @@ pub unsafe extern "system" fn wndproc(
                         }
                     }
                     Some(Hit::Group(index)) => {
-                        if GetKeyState(VK_SHIFT.0 as i32) < 0 || GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                        if GetKeyState(VK_SHIFT.0 as i32) < 0
+                            || GetKeyState(VK_CONTROL.0 as i32) < 0
+                        {
                             taskbar.new_instance(index);
                         } else {
                             taskbar.activate_group(index);
@@ -2535,7 +2724,8 @@ pub unsafe extern "system" fn wndproc(
                 }
             }
             LRESULT(0)
-        }        WM_KEYDOWN => {
+        }
+        WM_KEYDOWN => {
             if let Some(taskbar) = state(hwnd) {
                 if taskbar.handle_key(wparam.0 as u16) {
                     return LRESULT(0);
@@ -2548,7 +2738,8 @@ pub unsafe extern "system" fn wndproc(
             if let Some(taskbar) = state(hwnd) {
                 let x = (wparam.0 & 0xFFFF) as f32;
                 let y = ((wparam.0 >> 16) & 0xFFFF) as f32;
-                let (dip_x, dip_y) = taskbar.mouse_dips(LPARAM(((y as i32) << 16 | (x as i32 & 0xFFFF)) as isize));
+                let (dip_x, dip_y) =
+                    taskbar.mouse_dips(LPARAM(((y as i32) << 16 | (x as i32 & 0xFFFF)) as isize));
                 if let Some(Hit::Group(index)) = taskbar.hit_test(dip_x, dip_y) {
                     taskbar.activate_group(index);
                 } else if taskbar.hit_test(dip_x, dip_y) == Some(Hit::Start) {

@@ -5,9 +5,43 @@
 //! functions, which keeps them unit testable.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_RECENT: usize = 12;
 const HEADER: &str = "rustshell-apps\t1";
+
+/// Bumped on every write so the taskbar can reload pins changed by the Start
+/// menu (and vice versa) without polling the file.
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic revision of the on-disk store.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
+/// True when two app paths denote the same application.
+///
+/// System32 holds forwarders (`notepad.exe`) for packaged apps whose real image
+/// lives under `WindowsApps`; Windows merges them through the package identity,
+/// we fall back to the equal file name on either side.
+pub fn same_app(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let name = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let left = name(a);
+    if left.is_empty() || left != name(b) {
+        return false;
+    }
+    let packaged = |path: &str| path.to_lowercase().contains("\\windowsapps\\");
+    let forwarder = |path: &str| path.to_lowercase().contains("\\windows\\system32\\");
+    (packaged(a) && forwarder(b)) || (packaged(b) && forwarder(a))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -27,7 +61,7 @@ impl Entry {
         }
     }
 
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         self.path.to_lowercase()
     }
 }
@@ -36,6 +70,8 @@ impl Entry {
 pub struct Pins {
     pub pinned: Vec<Entry>,
     pub recent: Vec<Entry>,
+    /// Apps pinned to the taskbar, in bar order.
+    pub taskbar: Vec<Entry>,
 }
 
 fn sanitize(value: &str) -> String {
@@ -104,6 +140,7 @@ impl Pins {
         Self {
             pinned: defaults(),
             recent: Vec::new(),
+            taskbar: Vec::new(),
         }
     }
 
@@ -124,9 +161,21 @@ impl Pins {
                     launches: 0,
                     last_used: 0,
                 }),
+                "T" => pins.taskbar.push(Entry {
+                    name: name.to_string(),
+                    path: path.to_string(),
+                    launches: 1,
+                    last_used: 0,
+                }),
                 "R" => {
-                    let launches = fields.next().and_then(|value| value.parse().ok()).unwrap_or(1);
-                    let last_used = fields.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+                    let launches = fields
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(1);
+                    let last_used = fields
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
                     pins.recent.push(Entry {
                         name: name.to_string(),
                         path: path.to_string(),
@@ -160,6 +209,9 @@ impl Pins {
                 entry.name, entry.path, entry.launches, entry.last_used
             ));
         }
+        for entry in &self.taskbar {
+            text.push_str(&format!("T\t{}\t{}\n", entry.name, entry.path));
+        }
         text
     }
 
@@ -175,6 +227,49 @@ impl Pins {
         if std::fs::write(&path, self.render()).is_err() {
             crate::trace::line(&format!("pins: cannot write {}", path.display()));
         }
+        REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn is_taskbar_pinned(&self, path: &str) -> bool {
+        self.taskbar.iter().any(|entry| same_app(&entry.path, path))
+    }
+
+    /// Pins an app to the taskbar. Returns false when it was already pinned.
+    pub fn pin_taskbar(&mut self, name: &str, path: &str) -> bool {
+        if self.is_taskbar_pinned(path) {
+            return false;
+        }
+        self.taskbar.push(Entry::new(name, path));
+        self.save();
+        true
+    }
+
+    pub fn unpin_taskbar(&mut self, path: &str) -> bool {
+        let before = self.taskbar.len();
+        self.taskbar.retain(|entry| !same_app(&entry.path, path));
+        let changed = self.taskbar.len() != before;
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Replaces the taskbar order (used after dragging buttons around).
+    pub fn set_taskbar_order(&mut self, paths: &[String]) {
+        let mut ordered = Vec::with_capacity(self.taskbar.len());
+        for path in paths {
+            let key = path.to_lowercase();
+            if let Some(entry) = self.taskbar.iter().find(|entry| entry.key() == key) {
+                ordered.push(entry.clone());
+            }
+        }
+        for entry in &self.taskbar {
+            if !ordered.iter().any(|kept| kept.key() == entry.key()) {
+                ordered.push(entry.clone());
+            }
+        }
+        self.taskbar = ordered;
+        self.save();
     }
 
     pub fn is_pinned(&self, path: &str) -> bool {
@@ -258,6 +353,7 @@ mod tests {
         let mut pins = Pins {
             pinned: Vec::new(),
             recent: Vec::new(),
+            taskbar: Vec::new(),
         };
         assert!(pins.pin("A", "c:\\a.exe"));
         assert!(!pins.pin("A", "C:\\A.EXE"));
@@ -284,6 +380,46 @@ mod tests {
         pins.record("App 16", "c:\\app16.exe", 999);
         assert_eq!(pins.recent[0].path, "c:\\app16.exe");
         assert_eq!(pins.recent[0].launches, 2);
+    }
+
+    #[test]
+    fn taskbar_pins_round_trip_in_order() {
+        let mut pins = Pins::default();
+        pins.taskbar.clear();
+        assert!(pins.pin_taskbar("A", "C:\\\\A.exe"));
+        assert!(pins.pin_taskbar("B", "C:\\\\B.exe"));
+        assert!(!pins.pin_taskbar("A", "c:\\\\a.exe"));
+        assert!(pins.is_taskbar_pinned("c:\\\\a.EXE"));
+
+        let restored = Pins::parse(&pins.render());
+        assert_eq!(restored.taskbar.len(), 2);
+        assert_eq!(restored.taskbar[0].path, "C:\\\\A.exe");
+
+        let order = vec![
+            "c:\\\\b.exe".to_string(),
+            "c:\\\\a.exe".to_string(),
+            "c:\\\\gone.exe".to_string(),
+        ];
+        let mut restored = restored;
+        restored.set_taskbar_order(&order);
+        assert_eq!(restored.taskbar[0].path, "C:\\\\B.exe");
+        assert_eq!(restored.taskbar[1].path, "C:\\\\A.exe");
+
+        assert!(restored.unpin_taskbar("c:\\\\b.exe"));
+        assert_eq!(restored.taskbar.len(), 1);
+        assert!(
+            restored.pinned.is_empty(),
+            "taskbar pins must not touch start pins"
+        );
+    }
+
+    #[test]
+    fn packaged_payload_matches_its_forwarder() {
+        let payload = "c:\\program files\\windowsapps\\microsoft.windowsnotepad_1_x64__8wekyb3d8bbwe\\notepad\\notepad.exe";
+        assert!(same_app(payload, "C:\\WINDOWS\\System32\\notepad.exe"));
+        assert!(same_app("C:\\A\\App.exe", "c:\\a\\app.exe"));
+        assert!(!same_app("C:\\A\\app.exe", "C:\\B\\other.exe"));
+        assert!(!same_app(payload, "c:\\tools\\notepad.exe"));
     }
 
     #[test]

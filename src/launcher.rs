@@ -638,12 +638,26 @@ impl Launcher {
         let name = self.apps[app_index].name.clone();
         let path = self.apps[app_index].path_text.clone();
         let pinned_now = self.pins.is_pinned(&path);
+        let taskbar_pinned = self.pins.is_taskbar_pinned(&path);
+        let pinnable = path.to_lowercase().ends_with(".exe");
+        let taskbar_label = if !pinnable {
+            "Przypnij do paska zadań (tylko aplikacje klasyczne)"
+        } else if taskbar_pinned {
+            "Odepnij od paska zadań"
+        } else {
+            "Przypnij do paska zadań"
+        };
         let items = vec![
             crate::menu::Item::new(if pinned_now {
                 "Odepnij od Start"
             } else {
                 "Przypnij do Start"
             }),
+            if pinnable {
+                crate::menu::Item::new(taskbar_label)
+            } else {
+                crate::menu::Item::disabled(taskbar_label)
+            },
             crate::menu::Item::new("Uruchom").with_separator(),
         ];
 
@@ -663,6 +677,14 @@ impl Launcher {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 1 => {
+                    if launcher.pins.is_taskbar_pinned(&path) {
+                        launcher.pins.unpin_taskbar(&path);
+                    } else {
+                        launcher.pins.pin_taskbar(&name, &path);
+                    }
+                    crate::taskbar::refresh_bars();
+                }
+                2 => {
                     let index = launcher.ensure_entry(&name, &path);
                     launcher.launch_index(index);
                 }
