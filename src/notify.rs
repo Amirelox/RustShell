@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -34,14 +34,23 @@ const CLASS_NAME: PCWSTR = w!("RustShellNotifications");
 const WINDOW_TITLE: PCWSTR = w!("RustShell Notifications");
 const TOAST_CLASS: PCWSTR = w!("RustShellToast");
 
-const PANEL_WIDTH: f32 = 380.0;
-const CALENDAR_HEIGHT: f32 = 232.0;
-const CALENDAR_HEADER: f32 = 34.0;
+// Two columns exactly like the Windows 11 notification centre: the list on the
+// left, the calendar with the day header and the focus footer on the right.
+const PANEL_WIDTH: f32 = 640.0;
+const COLUMN_WIDTH: f32 = 300.0;
+const COLUMN_GAP: f32 = 16.0;
+const DAY_HEADER: f32 = 26.0;
+const CALENDAR_HEADER: f32 = 32.0;
+const WEEKDAY_ROW: f32 = 20.0;
 const CALENDAR_CELL: f32 = 28.0;
+const CALENDAR_ROWS: f32 = 6.0;
+const FOCUS_FOOTER: f32 = 36.0;
+const CALENDAR_HEIGHT: f32 =
+    DAY_HEADER + CALENDAR_HEADER + WEEKDAY_ROW + CALENDAR_ROWS * CALENDAR_CELL + FOCUS_FOOTER;
 const PANEL_HEADER: f32 = 46.0;
 const ENTRY_HEIGHT: f32 = 74.0;
-const PANEL_FOOTER: f32 = 40.0;
-const PANEL_PADDING: f32 = 12.0;
+const PANEL_PADDING: f32 = 14.0;
+const FOCUS_STEP_MINUTES: i32 = 30;
 const MAX_VISIBLE: usize = 5;
 const MAX_HISTORY: usize = 40;
 
@@ -92,6 +101,44 @@ const TITLE_EMPTY: &str = "Brak powiadomień";
 enum CalendarHit {
     Arrow(i32),
     Day(u32),
+    /// Start or stop a focus session.
+    FocusToggle,
+    /// Add or remove 30 minutes from the focus session length.
+    FocusStep(i32),
+}
+
+/// Focus session state, shared by the panel and the taskbar.
+static FOCUS_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// True while a focus (do-not-disturb) session runs.
+pub fn focus_active() -> bool {
+    let until = FOCUS_UNTIL.load(Ordering::Relaxed);
+    until > now_secs()
+}
+
+/// Minutes left in the running focus session.
+pub fn focus_minutes_left() -> u64 {
+    let until = FOCUS_UNTIL.load(Ordering::Relaxed);
+    until.saturating_sub(now_secs()).div_ceil(60)
+}
+
+/// Ends a running focus session, or starts one of `minutes` minutes.
+pub fn toggle_focus(minutes: u64) {
+    if focus_active() {
+        FOCUS_UNTIL.store(0, Ordering::Relaxed);
+        crate::trace::line("notify: focus off");
+    } else {
+        let until = now_secs() + minutes * 60;
+        FOCUS_UNTIL.store(until, Ordering::Relaxed);
+        crate::trace::line(&format!("notify: focus on for {minutes} min"));
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn current_year() -> i32 {
@@ -419,6 +466,8 @@ struct Panel {
     view_month: u32,
     hovered_day: Option<u32>,
     hovered_month_arrow: Option<i32>,
+    hovered_focus: Option<&'static str>,
+    focus_minutes: u64,
     anchor: RECT,
     edge: u32,
     dpi: u32,
@@ -448,6 +497,8 @@ impl Panel {
             view_month: current_month(),
             hovered_day: None,
             hovered_month_arrow: None,
+            hovered_focus: None,
+            focus_minutes: FOCUS_STEP_MINUTES as u64 * 2,
             anchor: RECT::default(),
             edge: ABE_BOTTOM,
             dpi: 96,
@@ -506,7 +557,25 @@ impl Panel {
 
     fn height_dips(&self) -> f32 {
         let shown = count().clamp(1, MAX_VISIBLE) as f32;
-        PANEL_HEADER + shown * ENTRY_HEIGHT + CALENDAR_HEIGHT + PANEL_FOOTER + PANEL_PADDING
+        let list = shown * ENTRY_HEIGHT;
+        PANEL_HEADER + list.max(CALENDAR_HEIGHT) + PANEL_PADDING
+    }
+
+    /// Left column (notifications) and right column (calendar).
+    fn columns(&self, size: D2D_SIZE_F) -> (D2D_RECT_F, D2D_RECT_F) {
+        let left = D2D_RECT_F {
+            left: PANEL_PADDING,
+            top: PANEL_HEADER,
+            right: PANEL_PADDING + COLUMN_WIDTH,
+            bottom: size.height - PANEL_PADDING,
+        };
+        let right = D2D_RECT_F {
+            left: left.right + COLUMN_GAP,
+            top: PANEL_HEADER,
+            right: size.width - PANEL_PADDING,
+            bottom: size.height - PANEL_PADDING,
+        };
+        (left, right)
     }
 
     unsafe fn place(&mut self) {
@@ -556,41 +625,27 @@ impl Panel {
     }
 
     /// Calendar below the notification list, like the Windows 11 flyout.
+    /// Calendar column: day header, month with arrows, weekday row, the grid
+    /// and the focus footer — the contents of the Windows 11 panel.
     unsafe fn draw_calendar(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
-        let shown = count().clamp(1, MAX_VISIBLE) as f32;
-        let top = PANEL_HEADER + shown * ENTRY_HEIGHT + 6.0;
-        if top + CALENDAR_HEIGHT > size.height {
-            return;
-        }
-        let left = PANEL_PADDING;
-        let right = size.width - PANEL_PADDING;
+        let (_, column) = self.columns(size);
+        let left = column.left;
+        let right = column.right;
+        let cell_width = (right - left) / 7.0;
 
-        if let Some(border) = &self.border {
-            let line = D2D_RECT_F {
-                left,
-                top: top - 4.0,
-                right,
-                bottom: top - 3.0,
-            };
-            target.FillRectangle(&line, border);
-        }
-
-        let header: Vec<u16> = format!(
-            "{} {}",
-            crate::calendar::month_name(self.view_month),
-            self.view_year
-        )
-        .encode_utf16()
-        .collect();
-        if let Some(brush) = &self.text {
+        let (year, month, day) = crate::calendar::today();
+        let day_label: Vec<u16> = crate::calendar::long_date(year, month, day)
+            .encode_utf16()
+            .collect();
+        if let Some(brush) = self.text.as_ref() {
             target.DrawText(
-                &header,
-                &self.header_format,
+                &day_label,
+                &self.title_format,
                 &D2D_RECT_F {
-                    left: left + 34.0,
-                    top,
-                    right: right - 34.0,
-                    bottom: top + CALENDAR_HEADER,
+                    left,
+                    top: column.top,
+                    right,
+                    bottom: column.top + DAY_HEADER,
                 },
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -598,15 +653,39 @@ impl Panel {
             );
         }
 
-        for (direction, x) in [(-1.0f32, left + 4.0), (1.0, right - 30.0)] {
+        let month_top = column.top + DAY_HEADER;
+        let header: Vec<u16> = format!(
+            "{} {}",
+            crate::calendar::month_name(self.view_month),
+            self.view_year
+        )
+        .encode_utf16()
+        .collect();
+        if let Some(brush) = self.text.as_ref() {
+            target.DrawText(
+                &header,
+                &self.header_format,
+                &D2D_RECT_F {
+                    left: left + 30.0,
+                    top: month_top,
+                    right: right - 30.0,
+                    bottom: month_top + CALENDAR_HEADER,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        for (direction, x) in [(-1.0f32, left), (1.0, right - 26.0)] {
             if self.hovered_month_arrow == Some(direction as i32) {
-                if let Some(hover) = &self.hover {
+                if let Some(hover) = self.hover.as_ref() {
                     let rounded = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: x,
-                            top: top + 4.0,
+                            top: month_top + 2.0,
                             right: x + 26.0,
-                            bottom: top + CALENDAR_HEADER - 4.0,
+                            bottom: month_top + CALENDAR_HEADER - 2.0,
                         },
                         radiusX: 6.0,
                         radiusY: 6.0,
@@ -619,15 +698,15 @@ impl Panel {
             } else {
                 "\u{203A}".encode_utf16().collect()
             };
-            if let Some(brush) = &self.text {
+            if let Some(brush) = self.muted.as_ref() {
                 target.DrawText(
                     &glyph,
                     &self.header_format,
                     &D2D_RECT_F {
                         left: x,
-                        top,
+                        top: month_top,
                         right: x + 26.0,
-                        bottom: top + CALENDAR_HEADER,
+                        bottom: month_top + CALENDAR_HEADER,
                     },
                     brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -636,22 +715,21 @@ impl Panel {
             }
         }
 
-        let grid_top = top + CALENDAR_HEADER;
-        let cell_width = (right - left) / 7.0;
+        let weekday_top = month_top + CALENDAR_HEADER;
         for (index, label) in ["Pn", "Wt", "Sr", "Cz", "Pt", "So", "Nd"]
             .iter()
             .enumerate()
         {
             let glyphs: Vec<u16> = label.encode_utf16().collect();
-            if let Some(brush) = &self.muted {
+            if let Some(brush) = self.muted.as_ref() {
                 target.DrawText(
                     &glyphs,
                     &self.time_format,
                     &D2D_RECT_F {
                         left: left + index as f32 * cell_width,
-                        top: grid_top,
+                        top: weekday_top,
                         right: left + (index + 1) as f32 * cell_width,
-                        bottom: grid_top + 16.0,
+                        bottom: weekday_top + WEEKDAY_ROW,
                     },
                     brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -660,29 +738,29 @@ impl Panel {
             }
         }
 
+        let grid_top = weekday_top + WEEKDAY_ROW;
         let first = crate::calendar::days_from_civil(self.view_year, self.view_month, 1);
         let offset = crate::calendar::weekday(first) as u32;
         let total = crate::calendar::days_in_month(self.view_year, self.view_month);
-        let today = crate::calendar::today();
-        let is_current = today.0 == self.view_year && today.1 == self.view_month;
+        let is_current = year == self.view_year && month == self.view_month;
 
         for slot in 0..42u32 {
-            let day = slot as i32 - offset as i32 + 1;
-            if day < 1 || day as u32 > total {
+            let day_number = slot as i32 - offset as i32 + 1;
+            if day_number < 1 || day_number as u32 > total {
                 continue;
             }
-            let day = day as u32;
+            let day_number = day_number as u32;
             let row = (slot / 7) as f32;
-            let column = (slot % 7) as f32;
+            let cell = (slot % 7) as f32;
             let rect = D2D_RECT_F {
-                left: left + column * cell_width + 2.0,
-                top: grid_top + 18.0 + row * CALENDAR_CELL,
-                right: left + (column + 1.0) * cell_width - 2.0,
-                bottom: grid_top + 18.0 + (row + 1.0) * CALENDAR_CELL,
+                left: left + cell * cell_width + 2.0,
+                top: grid_top + row * CALENDAR_CELL,
+                right: left + (cell + 1.0) * cell_width - 2.0,
+                bottom: grid_top + (row + 1.0) * CALENDAR_CELL,
             };
-            let is_today = is_current && day == today.2;
+            let is_today = is_current && day_number == day;
             if is_today {
-                if let Some(accent) = &self.accent {
+                if let Some(accent) = self.accent.as_ref() {
                     let rounded = D2D1_ROUNDED_RECT {
                         rect,
                         radiusX: 6.0,
@@ -690,8 +768,8 @@ impl Panel {
                     };
                     target.FillRoundedRectangle(&rounded, accent);
                 }
-            } else if self.hovered_day == Some(day) {
-                if let Some(hover) = &self.hover {
+            } else if self.hovered_day == Some(day_number) {
+                if let Some(hover) = self.hover.as_ref() {
                     let rounded = D2D1_ROUNDED_RECT {
                         rect,
                         radiusX: 6.0,
@@ -700,7 +778,7 @@ impl Panel {
                     target.FillRoundedRectangle(&rounded, hover);
                 }
             }
-            let glyphs: Vec<u16> = day.to_string().encode_utf16().collect();
+            let glyphs: Vec<u16> = day_number.to_string().encode_utf16().collect();
             let brush = if is_today {
                 self.background.as_ref()
             } else {
@@ -717,38 +795,122 @@ impl Panel {
                 );
             }
         }
+
+        let footer = focus_rect(size);
+        if focus_active() {
+            let mut label = String::from("Skupienie aktywne");
+            label.push(' ');
+            label.push('\u{2022}');
+            label.push_str(&format!(" {} min ", focus_minutes_left()));
+            label.push('\u{2014}');
+            label.push_str(" kliknij, aby zakończyć");
+            let units: Vec<u16> = label.encode_utf16().collect();
+            if let Some(brush) = self.accent.as_ref() {
+                target.DrawText(
+                    &units,
+                    &self.time_format,
+                    &footer,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        } else {
+            for (glyph, rect) in [
+                ("\u{2212}", focus_minus_rect(size)),
+                ("+", focus_plus_rect(size)),
+            ] {
+                let hovered = self.hovered_focus == Some(glyph);
+                if hovered && let Some(hover) = self.hover.as_ref() {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, hover);
+                }
+                let glyphs: Vec<u16> = glyph.encode_utf16().collect();
+                if let Some(brush) = self.muted.as_ref() {
+                    target.DrawText(
+                        &glyphs,
+                        &self.header_format,
+                        &rect,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+            let label: Vec<u16> = format!("Skupienie {} min", self.focus_minutes)
+                .encode_utf16()
+                .collect();
+            if let Some(brush) = self.muted.as_ref() {
+                target.DrawText(
+                    &label,
+                    &self.time_format,
+                    &D2D_RECT_F {
+                        left: footer.left + 34.0,
+                        top: footer.top,
+                        right: footer.right - 34.0,
+                        bottom: footer.bottom,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
     }
 
     fn calendar_hit(&self, size: D2D_SIZE_F, x: f32, y: f32) -> Option<CalendarHit> {
-        let shown = count().clamp(1, MAX_VISIBLE) as f32;
-        let top = PANEL_HEADER + shown * ENTRY_HEIGHT + 6.0;
-        if top + CALENDAR_HEIGHT > size.height || y < top {
+        let (_, column) = self.columns(size);
+        if x < column.left || x > column.right || y < column.top {
             return None;
         }
-        let left = PANEL_PADDING;
-        let right = size.width - PANEL_PADDING;
-        if y < top + CALENDAR_HEADER {
-            if x >= left + 4.0 && x < left + 30.0 {
+        let left = column.left;
+        let right = column.right;
+        let cell_width = (right - left) / 7.0;
+        let month_top = column.top + DAY_HEADER;
+
+        let footer = focus_rect(size);
+        if y >= footer.top {
+            if crate::notify::focus_active() {
+                return Some(CalendarHit::FocusToggle);
+            }
+            if contains(focus_minus_rect(size), x, y) {
+                return Some(CalendarHit::FocusStep(-1));
+            }
+            if contains(focus_plus_rect(size), x, y) {
+                return Some(CalendarHit::FocusStep(1));
+            }
+            if contains(footer, x, y) {
+                return Some(CalendarHit::FocusToggle);
+            }
+            return None;
+        }
+
+        if y < month_top + CALENDAR_HEADER && y >= month_top {
+            if x >= left && x < left + 30.0 {
                 return Some(CalendarHit::Arrow(-1));
             }
-            if x >= right - 30.0 && x < right - 4.0 {
+            if x >= right - 30.0 && x <= right {
                 return Some(CalendarHit::Arrow(1));
             }
             return None;
         }
-        let grid_top = top + CALENDAR_HEADER + 18.0;
+
+        let grid_top = month_top + CALENDAR_HEADER + WEEKDAY_ROW;
         if y < grid_top {
             return None;
         }
-        let cell_width = (right - left) / 7.0;
         let row = ((y - grid_top) / CALENDAR_CELL) as usize;
-        let column = ((x - left) / cell_width) as usize;
-        if row >= 6 || column >= 7 || x < left || x > right {
+        let cell = ((x - left) / cell_width) as usize;
+        if row >= CALENDAR_ROWS as usize || cell >= 7 {
             return None;
         }
         let first = crate::calendar::days_from_civil(self.view_year, self.view_month, 1);
         let offset = crate::calendar::weekday(first) as i32;
-        let day = (row * 7 + column) as i32 - offset + 1;
+        let day = (row * 7 + cell) as i32 - offset + 1;
         let total = crate::calendar::days_in_month(self.view_year, self.view_month) as i32;
         (day >= 1 && day <= total).then_some(CalendarHit::Day(day as u32))
     }
@@ -782,15 +944,16 @@ impl Panel {
             target.DrawRoundedRectangle(&rounded, border, 1.0, None);
         }
 
+        let (list_column, calendar_column) = self.columns(size);
         let header: Vec<u16> = TITLE_HEADER.encode_utf16().collect();
         if let Some(brush) = &self.text {
             target.DrawText(
                 &header,
                 &self.header_format,
                 &D2D_RECT_F {
-                    left: PANEL_PADDING + 4.0,
+                    left: list_column.left,
                     top: 6.0,
-                    right: size.width - PANEL_PADDING,
+                    right: list_column.right - 130.0,
                     bottom: PANEL_HEADER,
                 },
                 brush,
@@ -798,6 +961,7 @@ impl Panel {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+        let _ = calendar_column;
 
         let entries = entries();
         let shown: Vec<&Entry> = entries.iter().take(MAX_VISIBLE).collect();
@@ -809,9 +973,9 @@ impl Panel {
                     &hint,
                     &self.hint_format,
                     &D2D_RECT_F {
-                        left: PANEL_PADDING,
+                        left: list_column.left,
                         top: PANEL_HEADER,
-                        right: size.width - PANEL_PADDING,
+                        right: list_column.right,
                         bottom: PANEL_HEADER + ENTRY_HEIGHT,
                     },
                     brush,
@@ -824,9 +988,9 @@ impl Panel {
         for (index, entry) in shown.iter().enumerate() {
             let top = PANEL_HEADER + index as f32 * ENTRY_HEIGHT;
             let rect = D2D_RECT_F {
-                left: PANEL_PADDING,
+                left: list_column.left,
                 top,
-                right: size.width - PANEL_PADDING,
+                right: list_column.right,
                 bottom: top + ENTRY_HEIGHT - 4.0,
             };
             if let Some(panel) = &self.panel {
@@ -905,6 +1069,7 @@ impl Panel {
 
         self.draw_calendar(&target, size);
 
+        // "Wyczyść wszystko" lives in the list header, as in Windows 11.
         let footer = clear_rect(size);
         if self.hovered_clear {
             if let Some(hover) = &self.hover {
@@ -917,7 +1082,7 @@ impl Panel {
             }
         }
         let label: Vec<u16> = CLEAR_LABEL.encode_utf16().collect();
-        if let Some(brush) = &self.accent {
+        if let Some(brush) = &self.text {
             target.DrawText(
                 &label,
                 &self.hint_format,
@@ -933,11 +1098,12 @@ impl Panel {
 }
 
 fn clear_rect(size: D2D_SIZE_F) -> D2D_RECT_F {
+    let _ = size;
     D2D_RECT_F {
-        left: PANEL_PADDING,
-        top: size.height - PANEL_FOOTER + 2.0,
-        right: size.width - PANEL_PADDING,
-        bottom: size.height - 6.0,
+        left: PANEL_PADDING + COLUMN_WIDTH - 108.0,
+        top: 10.0,
+        right: PANEL_PADDING + COLUMN_WIDTH,
+        bottom: PANEL_HEADER - 6.0,
     }
 }
 
@@ -1223,6 +1389,7 @@ unsafe extern "system" fn panel_wndproc(
         }
         WM_LBUTTONUP => {
             let mut clear_now = false;
+            let mut hovered_focus = None;
             if let Some(panel) = state(hwnd) {
                 let (x, y) = mouse_dips(hwnd, lparam);
                 let size = panel
@@ -1236,18 +1403,32 @@ unsafe extern "system" fn panel_wndproc(
                         panel.place();
                     }
                     Some(CalendarHit::Day(_)) => {}
+                    Some(CalendarHit::FocusToggle) => {
+                        let minutes = panel.focus_minutes;
+                        toggle_focus(minutes);
+                    }
+                    Some(CalendarHit::FocusStep(direction)) => {
+                        let step = FOCUS_STEP_MINUTES as i64 * direction as i64;
+                        panel.focus_minutes =
+                            (panel.focus_minutes as i64 + step).clamp(30, 480) as u64;
+                    }
                     None => {
                         clear_now = size.width > 0.0 && contains(clear_rect(size), x, y);
+                        hovered_focus = focus_hover(size, x, y);
                     }
                 }
+            }
+            if let Some(panel) = state(hwnd) {
+                panel.hovered_focus = hovered_focus;
+                panel.place();
             }
             if clear_now {
                 clear();
                 if let Some(panel) = state(hwnd) {
                     panel.place();
                 }
-                let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1331,6 +1512,51 @@ fn mouse_dips(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     let y = ((packed >> 16) & 0xFFFF) as u16 as i16 as f32;
     let scale = unsafe { GetDpiForWindow(hwnd).max(96) as f32 } / 96.0;
     (x / scale, y / scale)
+}
+
+/// Focus footer of the calendar column.
+fn focus_rect(size: D2D_SIZE_F) -> D2D_RECT_F {
+    let left = PANEL_PADDING + COLUMN_WIDTH + COLUMN_GAP;
+    D2D_RECT_F {
+        left,
+        top: size.height - PANEL_PADDING - FOCUS_FOOTER,
+        right: size.width - PANEL_PADDING,
+        bottom: size.height - PANEL_PADDING,
+    }
+}
+
+fn focus_minus_rect(size: D2D_SIZE_F) -> D2D_RECT_F {
+    let footer = focus_rect(size);
+    D2D_RECT_F {
+        left: footer.left,
+        top: footer.top + 4.0,
+        right: footer.left + 28.0,
+        bottom: footer.bottom - 4.0,
+    }
+}
+
+fn focus_plus_rect(size: D2D_SIZE_F) -> D2D_RECT_F {
+    let footer = focus_rect(size);
+    D2D_RECT_F {
+        left: footer.right - 28.0,
+        top: footer.top + 4.0,
+        right: footer.right,
+        bottom: footer.bottom - 4.0,
+    }
+}
+
+/// Which focus control the pointer is over, if any.
+fn focus_hover(size: D2D_SIZE_F, x: f32, y: f32) -> Option<&'static str> {
+    if focus_active() {
+        return contains(focus_rect(size), x, y).then_some("stop");
+    }
+    if contains(focus_minus_rect(size), x, y) {
+        return Some("\u{2212}");
+    }
+    if contains(focus_plus_rect(size), x, y) {
+        return Some("+");
+    }
+    None
 }
 
 fn contains(rect: D2D_RECT_F, x: f32, y: f32) -> bool {

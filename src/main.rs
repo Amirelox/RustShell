@@ -3,6 +3,7 @@
 mod anim;
 mod audio;
 mod calendar;
+mod desktops;
 mod gfx;
 mod icons;
 mod jumplist;
@@ -15,7 +16,9 @@ mod osd;
 mod overflow;
 mod pins;
 mod previews;
+mod progress;
 mod quicksettings;
+mod settings;
 mod taskbar;
 mod taskview;
 mod theme;
@@ -78,6 +81,7 @@ fn main() -> windows::core::Result<()> {
     }
     trace::init();
     theme::refresh_flyout();
+    settings::reload();
 
     // `--restore-taskbar` is the escape hatch: it shows Explorer's bar again
     // and exits, so a crash in replace mode never locks the user out.
@@ -189,6 +193,20 @@ fn main() -> windows::core::Result<()> {
         taskbar::sync_monitors();
         if taskbar::bar_count() == 0 {
             return Err(windows::core::Error::from_thread());
+        }
+        settings::watch(host);
+        // Flyouts need a bar to anchor to, so these run after the bars exist.
+        if arguments.iter().any(|argument| argument == "--qs-demo") {
+            taskbar::toggle_quick_settings();
+        }
+        if arguments.iter().any(|argument| argument == "--panel-demo") {
+            taskbar::toggle_notifications();
+        }
+        if arguments
+            .iter()
+            .any(|argument| argument == "--progress-demo")
+        {
+            taskbar::apply_progress_demo();
         }
         if taskbar::Config::from_args().replace_native {
             taskbar::hide_native_taskbars();

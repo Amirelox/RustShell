@@ -34,15 +34,24 @@ use windows::core::{PCWSTR, w};
 const CLASS_NAME: PCWSTR = w!("RustShellQuickSettings");
 const WINDOW_TITLE: PCWSTR = w!("RustShell Quick Settings");
 
-const WIDTH: f32 = 380.0;
+// Measured Windows 11 layout: tiles on top, sliders below, footer at the
+// bottom with the battery state and the gear that opens Settings.
+const WIDTH: f32 = 360.0;
 const PADDING: f32 = 16.0;
 const SLIDER_ROW: f32 = 52.0;
 const TRACK_HEIGHT: f32 = 6.0;
 const KNOB_RADIUS: f32 = 9.0;
-const TILE_HEIGHT: f32 = 62.0;
+const TILE_COLUMNS: usize = 3;
+const TILE_ROWS: usize = 2;
+const TILE_HEIGHT: f32 = 64.0;
 const TILE_GAP: f32 = 8.0;
-const TILES_TOP: f32 = PADDING + SLIDER_ROW * 2.0 + 6.0;
-const HEIGHT: f32 = TILES_TOP + TILE_HEIGHT + TILE_GAP + PADDING;
+const TILES_TOP: f32 = PADDING;
+const DOTS_TOP: f32 = TILES_TOP + TILE_ROWS as f32 * (TILE_HEIGHT + TILE_GAP) + 2.0;
+const DOTS_HEIGHT: f32 = 12.0;
+const SLIDERS_TOP: f32 = DOTS_TOP + DOTS_HEIGHT + 20.0;
+const FOOTER_HEIGHT: f32 = 52.0;
+const HEIGHT: f32 = SLIDERS_TOP + SLIDER_ROW * 2.0 + FOOTER_HEIGHT;
+const TILES_PER_PAGE: usize = TILE_COLUMNS * TILE_ROWS;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 
 const BORDER: D2D1_COLOR_F = D2D1_COLOR_F {
@@ -95,13 +104,16 @@ const GLYPH_WIFI: &str = "\u{E701}";
 const GLYPH_BLUETOOTH: &str = "\u{E702}";
 const GLYPH_AIRPLANE: &str = "\u{E709}";
 const GLYPH_BATTERY: &str = "\u{E83F}";
+const GLYPH_ACCESS: &str = "\u{E776}";
+const GLYPH_NIGHT: &str = "\u{E708}";
+const GLYPH_PROJECT: &str = "\u{E7F4}";
 
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 
-const TILES: [(&str, &str, &str); 6] = [
+const TILES: [(&str, &str, &str); 9] = [
     ("Wycisz", GLYPH_VOLUME, ""),
     ("Wi-Fi", GLYPH_WIFI, "ms-settings:network-wifi"),
     ("Bluetooth", GLYPH_BLUETOOTH, "ms-settings:bluetooth"),
@@ -111,14 +123,22 @@ const TILES: [(&str, &str, &str); 6] = [
         "ms-settings:network-airplanemode",
     ),
     ("Bateria", GLYPH_BATTERY, "ms-settings:batterysaver"),
+    ("Dostępność", GLYPH_ACCESS, "ms-settings:easeofaccess"),
+    ("Tryb nocny", GLYPH_NIGHT, "ms-settings:nightlight"),
+    ("Projekt", GLYPH_PROJECT, "ms-settings:display"),
     ("Ustawienia", GLYPH_SETTINGS, "ms-settings:"),
 ];
+
+const PAGE_COUNT: usize = TILES.len().div_ceil(TILES_PER_PAGE);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     VolumeTrack,
     BrightnessTrack,
     Tile(usize),
+    Dot(usize),
+    Battery,
+    Gear,
 }
 
 pub fn is_open() -> bool {
@@ -151,6 +171,7 @@ struct QuickSettings {
     muted_audio: bool,
     dragging: Option<u8>,
     hovered: Option<Hit>,
+    page: usize,
     anchor: RECT,
     edge: u32,
     dpi: u32,
@@ -179,6 +200,7 @@ impl QuickSettings {
             muted_audio: false,
             dragging: None,
             hovered: None,
+            page: 0,
             anchor: RECT::default(),
             edge: ABE_BOTTOM,
             dpi: 96,
@@ -288,30 +310,30 @@ impl QuickSettings {
         let _ = EndPaint(self.hwnd, &paint);
     }
 
-    fn volume_track(&self, size: D2D_SIZE_F) -> D2D_RECT_F {
-        D2D_RECT_F {
-            left: PADDING + 34.0,
-            top: PADDING + 18.0,
-            right: size.width - PADDING - 46.0,
-            bottom: PADDING + 18.0 + TRACK_HEIGHT,
-        }
-    }
-
     fn brightness_track(&self, size: D2D_SIZE_F) -> D2D_RECT_F {
         D2D_RECT_F {
             left: PADDING + 34.0,
-            top: PADDING + SLIDER_ROW + 18.0,
+            top: SLIDERS_TOP + 18.0,
             right: size.width - PADDING - 46.0,
-            bottom: PADDING + SLIDER_ROW + 18.0 + TRACK_HEIGHT,
+            bottom: SLIDERS_TOP + 18.0 + TRACK_HEIGHT,
         }
     }
 
-    fn tile_rect(&self, size: D2D_SIZE_F, index: usize) -> D2D_RECT_F {
-        let columns = 6usize;
+    fn volume_track(&self, size: D2D_SIZE_F) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: PADDING + 34.0,
+            top: SLIDERS_TOP + SLIDER_ROW + 18.0,
+            right: size.width - PADDING - 46.0,
+            bottom: SLIDERS_TOP + SLIDER_ROW + 18.0 + TRACK_HEIGHT,
+        }
+    }
+
+    fn tile_rect(&self, size: D2D_SIZE_F, slot: usize) -> D2D_RECT_F {
         let gap = TILE_GAP;
-        let width = (size.width - PADDING * 2.0 - gap * (columns - 1) as f32) / columns as f32;
-        let column = index % columns;
-        let row = index / columns;
+        let width =
+            (size.width - PADDING * 2.0 - gap * (TILE_COLUMNS - 1) as f32) / TILE_COLUMNS as f32;
+        let column = slot % TILE_COLUMNS;
+        let row = slot / TILE_COLUMNS;
         let left = PADDING + column as f32 * (width + gap);
         let top = TILES_TOP + row as f32 * (TILE_HEIGHT + gap);
         D2D_RECT_F {
@@ -319,6 +341,38 @@ impl QuickSettings {
             top,
             right: left + width,
             bottom: top + TILE_HEIGHT,
+        }
+    }
+
+    fn dot_rect(&self, size: D2D_SIZE_F, page: usize) -> D2D_RECT_F {
+        let spacing = 14.0;
+        let width = PAGE_COUNT as f32 * spacing;
+        let left = (size.width - width) * 0.5 + page as f32 * spacing + 3.0;
+        D2D_RECT_F {
+            left,
+            top: DOTS_TOP + 3.0,
+            right: left + 8.0,
+            bottom: DOTS_TOP + 11.0,
+        }
+    }
+
+    fn battery_rect(&self, size: D2D_SIZE_F) -> D2D_RECT_F {
+        let top = size.height - FOOTER_HEIGHT;
+        D2D_RECT_F {
+            left: PADDING,
+            top: top + 8.0,
+            right: size.width - PADDING - 44.0,
+            bottom: size.height - 8.0,
+        }
+    }
+
+    fn gear_rect(&self, size: D2D_SIZE_F) -> D2D_RECT_F {
+        let top = size.height - FOOTER_HEIGHT;
+        D2D_RECT_F {
+            left: size.width - PADDING - 36.0,
+            top: top + 8.0,
+            right: size.width - PADDING,
+            bottom: size.height - 8.0,
         }
     }
 
@@ -344,6 +398,15 @@ impl QuickSettings {
             target.DrawRoundedRectangle(&rounded, border, 1.0, None);
         }
 
+        // Windows 11 puts brightness above the volume slider.
+        self.draw_slider(
+            &target,
+            size,
+            self.brightness_track(size),
+            GLYPH_BRIGHTNESS,
+            self.brightness.unwrap_or(0),
+            self.brightness.is_some(),
+        );
         self.draw_slider(
             &target,
             size,
@@ -356,17 +419,12 @@ impl QuickSettings {
             self.volume,
             true,
         );
-        self.draw_slider(
-            &target,
-            size,
-            self.brightness_track(size),
-            GLYPH_BRIGHTNESS,
-            self.brightness.unwrap_or(0),
-            self.brightness.is_some(),
-        );
 
-        for (index, (label, glyph, _)) in TILES.iter().enumerate() {
-            let rect = self.tile_rect(size, index);
+        let first = self.page * TILES_PER_PAGE;
+        let last = (first + TILES_PER_PAGE).min(TILES.len());
+        for (slot, index) in (first..last).enumerate() {
+            let (label, glyph, _) = TILES[index];
+            let rect = self.tile_rect(size, slot);
             let active = index == 0 && self.muted_audio;
             let hovered = self.hovered == Some(Hit::Tile(index));
             let brush = if active {
@@ -420,7 +478,99 @@ impl QuickSettings {
             }
         }
 
+        self.draw_pagination(&target, size);
+        self.draw_footer(&target, size);
+
         let _ = target.EndDraw(None, None);
+    }
+
+    /// Page dots, one per page of tiles; the active page uses the accent.
+    unsafe fn draw_pagination(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        if PAGE_COUNT <= 1 {
+            return;
+        }
+        for page in 0..PAGE_COUNT {
+            let brush = if page == self.page {
+                self.accent.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            let Some(brush) = brush else {
+                continue;
+            };
+            let mut dot = D2D1_ELLIPSE::default();
+            let rect = self.dot_rect(size, page);
+            dot.point.x = (rect.left + rect.right) * 0.5;
+            dot.point.y = (rect.top + rect.bottom) * 0.5;
+            dot.radiusX = if page == self.page { 4.0 } else { 3.0 };
+            dot.radiusY = dot.radiusX;
+            target.FillEllipse(&dot, brush);
+        }
+    }
+
+    /// Footer: battery state on the left, the gear that opens Settings on the
+    /// right - the two controls Windows 11 keeps there.
+    unsafe fn draw_footer(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        let top = size.height - FOOTER_HEIGHT;
+        let battery = crate::audio::battery_percent();
+        let label = match battery {
+            Some(percent) => format!("Bateria {percent}%"),
+            None => "Zasilanie sieciowe".to_string(),
+        };
+        let units: Vec<u16> = label.encode_utf16().collect();
+        if let Some(brush) = self.muted.as_ref() {
+            target.DrawText(
+                &units,
+                &self.value_format,
+                &D2D_RECT_F {
+                    left: PADDING,
+                    top: top + 8.0,
+                    right: size.width - PADDING - 44.0,
+                    bottom: size.height - 8.0,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        if let Some(border) = self.border.as_ref() {
+            let line = D2D_RECT_F {
+                left: PADDING,
+                top,
+                right: size.width - PADDING,
+                bottom: top + 1.0,
+            };
+            target.FillRectangle(&line, border);
+        }
+        let gear = self.gear_rect(size);
+        let hovered = self.hovered == Some(Hit::Gear);
+        if let Some(brush) = self.muted.as_ref() {
+            let glyph: Vec<u16> = GLYPH_SETTINGS.encode_utf16().collect();
+            target.DrawText(
+                &glyph,
+                &self.glyph_format,
+                &gear,
+                if hovered {
+                    self.text.as_ref().unwrap_or(brush)
+                } else {
+                    brush
+                },
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        if hovered && let Some(accent) = self.accent.as_ref() {
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: gear.left - 4.0,
+                    right: gear.right + 4.0,
+                    ..gear
+                },
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            target.FillRoundedRectangle(&rounded, accent);
+        }
     }
 
     unsafe fn draw_slider(
@@ -525,10 +675,23 @@ impl QuickSettings {
                 return Some(Hit::BrightnessTrack);
             }
         }
-        for index in 0..TILES.len() {
-            if contains(self.tile_rect(size, index), x, y) {
+        let first = self.page * TILES_PER_PAGE;
+        let last = (first + TILES_PER_PAGE).min(TILES.len());
+        for (slot, index) in (first..last).enumerate() {
+            if contains(self.tile_rect(size, slot), x, y) {
                 return Some(Hit::Tile(index));
             }
+        }
+        for page in 0..PAGE_COUNT {
+            if contains(padded(self.dot_rect(size, page)), x, y) {
+                return Some(Hit::Dot(page));
+            }
+        }
+        if contains(self.gear_rect(size), x, y) {
+            return Some(Hit::Gear);
+        }
+        if contains(self.battery_rect(size), x, y) {
+            return Some(Hit::Battery);
         }
         None
     }
@@ -793,18 +956,27 @@ unsafe extern "system" fn wndproc(
                         .as_ref()
                         .map(|target| target.GetSize())
                         .unwrap_or_default();
-                    if let Some(Hit::Tile(index)) = state.hit_test(size, x, y) {
-                        if index == 0 {
-                            crate::audio::toggle_mute();
-                            state.muted_audio = crate::audio::muted();
-                            state.volume = crate::audio::volume().unwrap_or(state.volume);
-                            crate::trace::line(&format!(
-                                "quicksettings: muted={}",
-                                state.muted_audio
-                            ));
-                        } else {
-                            launch = Some(TILES[index].2);
+                    match state.hit_test(size, x, y) {
+                        Some(Hit::Tile(index)) => {
+                            if index == 0 {
+                                crate::audio::toggle_mute();
+                                state.muted_audio = crate::audio::muted();
+                                state.volume = crate::audio::volume().unwrap_or(state.volume);
+                                crate::trace::line(&format!(
+                                    "quicksettings: muted={}",
+                                    state.muted_audio
+                                ));
+                            } else {
+                                launch = Some(TILES[index].2);
+                            }
                         }
+                        Some(Hit::Dot(page)) => {
+                            state.page = page.min(PAGE_COUNT - 1);
+                            crate::trace::line(&format!("quicksettings: page={}", state.page));
+                        }
+                        Some(Hit::Gear) => launch = Some("ms-settings:"),
+                        Some(Hit::Battery) => launch = Some("ms-settings:batterysaver"),
+                        _ => {}
                     }
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);

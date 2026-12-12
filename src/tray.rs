@@ -468,6 +468,27 @@ unsafe fn on_copy_data(hwnd: HWND, data: &COPYDATASTRUCT) {
     };
 
     match data.dwData {
+        crate::progress::RS_NOTIFY_PROGRESS => {
+            let payload =
+                std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize);
+            if let Some((target, progress)) = crate::progress::decode(payload) {
+                if IsWindow(Some(target)).as_bool() {
+                    let state = progress.state;
+                    let completed = progress.completed;
+                    let total = progress.total;
+                    if state == 0 {
+                        crate::progress::clear(target);
+                    } else {
+                        crate::progress::set(target, progress);
+                    }
+                    crate::trace::line(&format!(
+                        "progress: {completed}/{total} state={state} on {:?}",
+                        target.0
+                    ));
+                }
+            }
+            return;
+        }
         CD_ADD | CD_MODIFY => upsert(&notify),
         CD_DELETE => remove(&notify),
         CD_SET_VERSION => set_version(&notify),

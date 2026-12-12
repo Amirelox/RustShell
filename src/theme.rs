@@ -216,6 +216,7 @@ fn system_color(index: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> D2D1_C
 }
 
 /// Windows 11 centres the taskbar cluster by default (`TaskbarAl` = 1).
+#[allow(dead_code)] // superseded by settings::current().centered, kept for reference
 pub fn taskbar_centered() -> bool {
     const ADVANCED: PCWSTR =
         windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");

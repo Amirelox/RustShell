@@ -38,6 +38,10 @@ const PADDING: f32 = 64.0;
 const GAP: f32 = 24.0;
 const CARD_TITLE: f32 = 30.0;
 const MAX_CARDS: usize = 12;
+/// Height of the virtual desktop strip under the cards.
+const STRIP_HEIGHT: f32 = 52.0;
+const STRIP_BUTTON: f32 = 40.0;
+const STRIP_GAP: f32 = 10.0;
 
 const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
 const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
@@ -115,7 +119,16 @@ pub struct TaskView {
     cards: Vec<Card>,
     hovered: Option<usize>,
     origin: POINT,
+    /// Virtual desktop strip: which button the pointer is over.
+    strip_hovered: Option<usize>,
 }
+
+/// The three controls in the desktop strip, in display order.
+const STRIP_LABELS: [&str; 3] = [
+    "\u{2039}  Poprzedni",
+    "Nast\u{119}pny  \u{203A}",
+    "+  Nowy pulpit",
+];
 
 impl TaskView {
     unsafe fn new(hwnd: HWND) -> windows::core::Result<Self> {
@@ -133,6 +146,7 @@ impl TaskView {
             title_format: format(&dwrite, 12.5)?,
             hint_format: format(&dwrite, 11.5)?,
             cards: Vec::new(),
+            strip_hovered: None,
             hovered: None,
             origin: POINT { x: 0, y: 0 },
         })
@@ -207,6 +221,10 @@ impl TaskView {
                 height: 1080.0,
             });
 
+        crate::trace::line(&format!(
+            "taskview: {} candidate windows",
+            context.items.len()
+        ));
         self.cards = context
             .items
             .into_iter()
@@ -420,6 +438,8 @@ impl TaskView {
             }
         }
 
+        self.draw_strip(&target, size);
+
         let hint: Vec<u16> = HINT.encode_utf16().collect();
         if let Some(brush) = &self.muted {
             target.DrawText(
@@ -427,9 +447,9 @@ impl TaskView {
                 &self.hint_format,
                 &D2D_RECT_F {
                     left: 0.0,
-                    top: size.height - 42.0,
+                    top: size.height - 20.0,
                     right: size.width,
-                    bottom: size.height - 20.0,
+                    bottom: size.height - 2.0,
                 },
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -438,6 +458,76 @@ impl TaskView {
         }
 
         let _ = target.EndDraw(None, None);
+    }
+
+    /// The virtual desktop strip: previous / next / new, exactly the controls
+    /// Windows 11 shows under the cards in Task View.
+    unsafe fn draw_strip(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        for (index, label) in STRIP_LABELS.iter().enumerate() {
+            let rect = self.strip_rect(size, index);
+            let hovered = self.strip_hovered == Some(index);
+            let brush = if hovered {
+                self.card_hover.as_ref()
+            } else {
+                self.card.as_ref()
+            };
+            if let Some(brush) = brush {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                target.FillRoundedRectangle(&rounded, brush);
+            }
+            if hovered && let Some(brush) = self.accent.as_ref() {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                target.DrawRoundedRectangle(&rounded, brush, 1.5, None);
+            }
+            let units: Vec<u16> = label.encode_utf16().collect();
+            if let Some(brush) = self.text.as_ref() {
+                target.DrawText(
+                    &units,
+                    &self.title_format,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    /// Geometry of the desktop strip button `index` (0 = previous, 1 = next,
+    /// 2 = new).
+    fn strip_rect(&self, size: D2D_SIZE_F, index: usize) -> D2D_RECT_F {
+        let widths = [150.0f32, 150.0, 160.0];
+        let total: f32 = widths.iter().sum::<f32>() + STRIP_GAP * (widths.len() - 1) as f32;
+        let left = (size.width - total) * 0.5;
+        let mut x = left;
+        for (position, width) in widths.iter().enumerate() {
+            if position == index {
+                let top = size.height - STRIP_HEIGHT - 24.0;
+                return D2D_RECT_F {
+                    left: x,
+                    top,
+                    right: x + width,
+                    bottom: top + STRIP_BUTTON,
+                };
+            }
+            x += width + STRIP_GAP;
+        }
+        D2D_RECT_F::default()
+    }
+
+    fn strip_at(&self, size: D2D_SIZE_F, x: f32, y: f32) -> Option<usize> {
+        (0..STRIP_LABELS.len()).find(|index| {
+            let rect = self.strip_rect(size, *index);
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        })
     }
 
     fn card_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -471,6 +561,12 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> windows::co
     let mut process_id = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut process_id));
     if process_id == context.process_id {
+        return true.into();
+    }
+
+    // Windows living on another virtual desktop do not belong in this view,
+    // exactly like the shell hides them from Alt+Tab.
+    if !crate::desktops::is_on_current(hwnd) {
         return true.into();
     }
 
@@ -759,9 +855,16 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEMOVE => {
             if let Some(view) = state(hwnd) {
                 let (x, y) = mouse_dips(hwnd, lparam);
+                let size = view
+                    .target
+                    .as_ref()
+                    .map(|target| target.GetSize())
+                    .unwrap_or_default();
                 let hovered = view.card_at(x, y);
-                if hovered != view.hovered {
+                let strip = view.strip_at(size, x, y);
+                if hovered != view.hovered || strip != view.strip_hovered {
                     view.hovered = hovered;
+                    view.strip_hovered = strip;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -769,15 +872,44 @@ unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONUP => {
             let mut chosen = None;
+            let mut desktop_action = None;
             if let Some(view) = state(hwnd) {
                 let (x, y) = mouse_dips(hwnd, lparam);
-                if let Some(index) = view.card_at(x, y) {
-                    chosen = Some(view.cards[index].hwnd);
+                let size = view
+                    .target
+                    .as_ref()
+                    .map(|target| target.GetSize())
+                    .unwrap_or_default();
+                match view.strip_at(size, x, y) {
+                    Some(0) => desktop_action = Some(0u8),
+                    Some(1) => desktop_action = Some(1),
+                    Some(_) => desktop_action = Some(2),
+                    None => {
+                        if let Some(index) = view.card_at(x, y) {
+                            chosen = Some(view.cards[index].hwnd);
+                        }
+                    }
                 }
             }
-            hide(hwnd);
-            if let Some(target) = chosen {
-                activate(target);
+            match desktop_action {
+                Some(0) => {
+                    crate::desktops::previous();
+                    hide(hwnd);
+                }
+                Some(1) => {
+                    crate::desktops::next();
+                    hide(hwnd);
+                }
+                Some(_) => {
+                    crate::desktops::create();
+                    hide(hwnd);
+                }
+                None => {
+                    hide(hwnd);
+                    if let Some(target) = chosen {
+                        activate(target);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -852,6 +984,7 @@ mod tests {
                     .and_then(|(_, dwrite)| format(&dwrite, 11.0))
                     .expect("format"),
                 cards: Vec::new(),
+                strip_hovered: None,
                 hovered: None,
                 origin: POINT { x: 0, y: 0 },
             }

@@ -86,7 +86,7 @@ unsafe extern "system" fn collect_desktop_window(hwnd: HWND, lparam: LPARAM) -> 
     BOOL(1)
 }
 const SYSTEM_TRAY_WIDTH: f32 = crate::tokens::SYSTEM_TRAY_WIDTH;
-const WM_APP_REFRESH: u32 = WM_APP + 1;
+pub(crate) const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 
@@ -115,6 +115,9 @@ thread_local! {
         height_dips: BASE_HEIGHT_DIPS,
         auto_hide: false,
         replace_native: false,
+        buttons_scope: 0,
+        hide_fullscreen: true,
+        height_from_flag: false,
     }) };
     static POSITIONING: Cell<bool> = const { Cell::new(false) };
 }
@@ -126,6 +129,13 @@ pub struct Config {
     pub height_dips: f32,
     pub auto_hide: bool,
     pub replace_native: bool,
+    /// Which windows get a button: 0 = every monitor, 1 = primary + this
+    /// monitor, 2 = this monitor only (Windows `MMTaskbarMode`).
+    pub buttons_scope: u8,
+    /// Hide the bar while a fullscreen app runs on its monitor.
+    pub hide_fullscreen: bool,
+    /// True when `--height=` was passed, so `TaskbarSi` must not win.
+    pub height_from_flag: bool,
 }
 
 impl Default for Config {
@@ -136,6 +146,9 @@ impl Default for Config {
             height_dips: BASE_HEIGHT_DIPS,
             auto_hide: false,
             replace_native: false,
+            buttons_scope: 0,
+            hide_fullscreen: true,
+            height_from_flag: false,
         }
     }
 }
@@ -148,6 +161,10 @@ impl Config {
                 "--top" => config.edge = ABE_TOP,
                 "--overlay" => config.reserve_space = false,
                 "--auto-hide" => config.auto_hide = true,
+                "--buttons=current" => config.buttons_scope = 2,
+                "--buttons=primary" => config.buttons_scope = 1,
+                "--buttons=all" => config.buttons_scope = 0,
+                "--no-fullscreen-hide" => config.hide_fullscreen = false,
                 // Explorer keeps its appbar reservation while its bar is only
                 // hidden, so the strip below the work area is already free:
                 // never register a second appbar on top of it.
@@ -159,6 +176,7 @@ impl Config {
                     if let Some(value) = arg.strip_prefix("--height=") {
                         if let Ok(height) = value.parse::<f32>() {
                             config.height_dips = height.clamp(24.0, 96.0);
+                            config.height_from_flag = true;
                         }
                     }
                 }
@@ -174,6 +192,65 @@ pub fn set_config(config: Config) {
 
 fn config() -> Config {
     CONFIG.with(|slot| slot.get())
+}
+
+/// Handle of the primary monitor, so a bar knows whether it is "the" bar.
+fn primary_monitor() -> HMONITOR {
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// True when the shell should step aside on `monitor`: either the shell itself
+/// reports a fullscreen D3D app, or the foreground window covers the monitor
+/// edge to edge without the 8 px overhang a maximised window has.
+unsafe fn monitor_is_fullscreen(monitor: HMONITOR) -> bool {
+    use windows::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+
+    if let Ok(state) = SHQueryUserNotificationState()
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
+    {
+        return true;
+    }
+
+    let foreground = GetForegroundWindow();
+    if foreground.0.is_null() {
+        return false;
+    }
+    let mut owner = 0u32;
+    GetWindowThreadProcessId(foreground, Some(&mut owner));
+    if owner == std::process::id() {
+        return false;
+    }
+    if MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST).0 != monitor.0 {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(foreground, &mut rect).is_err() {
+        return false;
+    }
+    let area = info.rcMonitor;
+    let covers = rect.left <= area.left
+        && rect.top <= area.top
+        && rect.right >= area.right
+        && rect.bottom >= area.bottom;
+    if !covers {
+        return false;
+    }
+    // A maximised window sticks out by the invisible resize border; a real
+    // fullscreen window matches the monitor exactly.
+    let overhangs = rect.left < area.left
+        || rect.top < area.top
+        || rect.right > area.right
+        || rect.bottom > area.bottom;
+    !overhangs
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,6 +327,8 @@ impl TaskGroup {
 struct EnumContext {
     taskbar: HWND,
     monitor: HMONITOR,
+    /// Show buttons for windows on every monitor, not only this one.
+    all_monitors: bool,
     process_id: u32,
     items: Vec<(HWND, String)>,
 }
@@ -257,6 +336,8 @@ struct EnumContext {
 pub struct Taskbar {
     hwnd: HWND,
     monitor: HMONITOR,
+    /// True for the monitor that hosts the primary desktop.
+    is_primary: bool,
     config: Config,
     d2d: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
@@ -274,6 +355,10 @@ pub struct Taskbar {
     #[allow(dead_code)] // used by the window previews (T4)
     task_format: IDWriteTextFormat,
     glyph_format: IDWriteTextFormat,
+    /// Small bold digits for the notification badge.
+    badge_format: IDWriteTextFormat,
+    /// Text colour on top of the accent badge.
+    theme_badge_text: Option<ID2D1SolidColorBrush>,
     callback_message: u32,
     appbar_registered: bool,
     timer: usize,
@@ -306,6 +391,8 @@ pub struct Taskbar {
     focused: Option<usize>,
     autohide: bool,
     hidden: bool,
+    /// True while the bar is hidden because a fullscreen app is running.
+    fullscreen_hidden: bool,
     /// Start-menu store also holds the taskbar pins, so one file is enough.
     pins: std::rc::Rc<std::cell::RefCell<crate::pins::Pins>>,
     /// Revision of the pin store the cached copy came from.
@@ -328,10 +415,12 @@ impl Taskbar {
         let date_format = text_format(&dwrite, 10.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         let task_format = text_format(&dwrite, 12.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let glyph_format = glyph_text_format(&dwrite, 13.0)?;
+        let badge_format = text_format(&dwrite, 10.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
         Ok(Self {
             hwnd,
             monitor,
+            is_primary: monitor == primary_monitor(),
             config,
             d2d,
             target: None,
@@ -348,6 +437,8 @@ impl Taskbar {
             last_date: String::new(),
             task_format,
             glyph_format,
+            badge_format,
+            theme_badge_text: None,
             callback_message: RegisterWindowMessageW(w!("RustShellTaskbarAppBar")),
             appbar_registered: false,
             timer: 0,
@@ -378,6 +469,7 @@ impl Taskbar {
             focused: None,
             autohide: config.auto_hide,
             hidden: false,
+            fullscreen_hidden: false,
             pins: std::rc::Rc::new(std::cell::RefCell::new(crate::pins::Pins::load())),
             pins_revision: crate::pins::revision(),
         })
@@ -454,7 +546,14 @@ impl Taskbar {
         } else {
             monitor_dpi(self.monitor)
         };
-        let height = (self.config.height_dips * dpi / 96.0).round().max(24.0) as i32;
+        // TaskbarSi from the registry sets the height; an explicit --height=
+        // flag wins over it.
+        let height_dips = if self.config.height_from_flag {
+            self.config.height_dips
+        } else {
+            crate::settings::current().bar_height()
+        };
+        let height = (height_dips * dpi / 96.0).round().max(24.0) as i32;
 
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -608,6 +707,8 @@ impl Taskbar {
                 self.hover = Some(target.CreateSolidColorBrush(&self.theme.hover, None)?);
                 self.active = Some(target.CreateSolidColorBrush(&self.theme.active, None)?);
                 self.accent = Some(target.CreateSolidColorBrush(&self.theme.accent, None)?);
+                self.theme_badge_text =
+                    Some(target.CreateSolidColorBrush(&self.theme.on_accent, None)?);
                 self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
                 self.target = Some(target);
             }
@@ -624,9 +725,13 @@ impl Taskbar {
     }
 
     unsafe fn refresh_windows(&mut self) -> bool {
+        // Windows 11 shows the same buttons on every bar by default
+        // (MMTaskbarMode = 0); a window on monitor B is a button on both bars.
         let mut context = EnumContext {
             taskbar: self.hwnd,
             monitor: self.monitor,
+            all_monitors: self.config.buttons_scope == 0
+                || (self.config.buttons_scope == 1 && self.is_primary),
             process_id: std::process::id(),
             items: Vec::new(),
         };
@@ -796,7 +901,21 @@ impl Taskbar {
     /// True when the chevron has something to show: hidden icons or icons that
     /// did not fit inline.
     fn has_tray_overflow(&self) -> bool {
+        // With "ukryte ikony" disabled Explorer drops the chevron and shows
+        // every icon inline.
+        if !crate::settings::current().auto_tray {
+            return false;
+        }
         crate::tray::hidden_count() > 0 || crate::tray::visible_count() > MAX_TRAY_VISIBLE
+    }
+
+    /// Inline tray slots: all visible icons when the chevron is disabled.
+    fn inline_limit(&self) -> usize {
+        if crate::settings::current().auto_tray {
+            MAX_TRAY_VISIBLE
+        } else {
+            usize::MAX
+        }
     }
 
     fn layout(&mut self, size: D2D_SIZE_F) {
@@ -845,7 +964,7 @@ impl Taskbar {
             bottom,
         };
 
-        self.tray_slots = crate::tray::visible_indices(MAX_TRAY_VISIBLE);
+        self.tray_slots = crate::tray::visible_indices(self.inline_limit());
         self.visible_tray = self.tray_slots.len();
         let overflow = self.has_tray_overflow();
         let mut tray_width = self.visible_tray as f32 * TRAY_SLOT;
@@ -893,7 +1012,7 @@ impl Taskbar {
         let cluster_width =
             START_WIDTH + SEARCH_SLOT + TASKVIEW_SLOT + apps_width + BUTTON_GAP * 2.0;
         let free = (available_right - available_left).max(0.0);
-        let mut x = if crate::theme::taskbar_centered() && free > cluster_width {
+        let mut x = if crate::settings::current().centered && free > cluster_width {
             available_left + (free - cluster_width) * 0.5
         } else {
             available_left
@@ -1011,8 +1130,19 @@ impl Taskbar {
                 };
                 target.FillRoundedRectangle(&rounded, brush);
             }
+
+            // Progress and badge, the two ITaskbarList3 visuals applications
+            // expect to see on the button.
+            let handles: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
+            if let Some(progress) = crate::progress::for_windows(&handles) {
+                self.draw_progress(&target, group.rect, &progress);
+            }
         }
 
+        // Icons are composited with GDI, so they have to go down before the
+        // Direct2D overlay pass, otherwise a badge or a progress bar would be
+        // painted over by the icon bitmap.
+        self.draw_icons();
         self.draw_tray_highlight(&target);
         self.draw_notify_button(&target);
         self.draw_glyph_button(
@@ -1038,16 +1168,22 @@ impl Taskbar {
             }
         }
         self.draw_system_tray(&target);
-        self.draw_glyph_button(
-            &target,
-            self.taskview_rect,
-            GLYPH_TASKVIEW,
-            self.hovered == Some(Hit::TaskView) || crate::taskview::is_open(),
-        );
+        if crate::settings::current().show_task_view {
+            self.draw_glyph_button(
+                &target,
+                self.taskview_rect,
+                GLYPH_TASKVIEW,
+                self.hovered == Some(Hit::TaskView) || crate::taskview::is_open(),
+            );
+        }
         self.draw_icons();
         self.draw_focus(&target);
 
         if let Some(muted) = &self.muted {
+            if crate::settings::current().hide_clock {
+                let _ = target.EndDraw(None, None);
+                return;
+            }
             if self.hovered == Some(Hit::Clock) || crate::notify::is_open() {
                 if let Some(brush) = &self.hover {
                     let rounded = D2D1_ROUNDED_RECT {
@@ -1357,7 +1493,99 @@ impl Taskbar {
         }
     }
 
-    /// Network, volume and battery buttons. Any of them opens Quick Settings,
+    /// Thin bar along the bottom of a button, plus the badge text over the
+    /// Thin bar along the bottom of a button, plus the badge text over the
+    fn draw_progress(
+        &self,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        progress: &crate::progress::Progress,
+    ) {
+        unsafe {
+            let colour = match progress.state {
+                3 => D2D1_COLOR_F {
+                    r: 0.90,
+                    g: 0.25,
+                    b: 0.25,
+                    a: 1.0,
+                },
+                2 => D2D1_COLOR_F {
+                    r: 0.95,
+                    g: 0.75,
+                    b: 0.20,
+                    a: 1.0,
+                },
+                _ => D2D1_COLOR_F {
+                    r: 0.20,
+                    g: 0.72,
+                    b: 0.35,
+                    a: 1.0,
+                },
+            };
+            if let Ok(brush) = target.CreateSolidColorBrush(&colour, None) {
+                let track = D2D_RECT_F {
+                    left: rect.left + 3.0,
+                    right: rect.right - 3.0,
+                    top: rect.bottom - 5.0,
+                    bottom: rect.bottom - 2.0,
+                };
+                let width = track.right - track.left;
+                let filled = if progress.state == 4 {
+                    // Indeterminate: a short block that slides, approximated by
+                    // a fixed third so it still reads as "working".
+                    width / 3.0
+                } else {
+                    width * progress.fraction()
+                };
+                if filled > 0.5 {
+                    let bar = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            right: track.left + filled,
+                            ..track
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    target.FillRoundedRectangle(&bar, &brush);
+                }
+            }
+            let units: Vec<u16> = progress
+                .badge
+                .clone()
+                .unwrap_or_default()
+                .encode_utf16()
+                .collect();
+            if !units.is_empty() {
+                let center_x = rect.right - 12.0;
+                let center_y = rect.bottom - 20.0;
+                if let Some(accent) = self.accent.as_ref() {
+                    let mut dot = D2D1_ELLIPSE::default();
+                    dot.point.x = center_x;
+                    dot.point.y = center_y;
+                    dot.radiusX = 8.0;
+                    dot.radiusY = 8.0;
+                    target.FillEllipse(&dot, accent);
+                }
+                if let Some(brush) = self.theme_badge_text.as_ref() {
+                    target.DrawText(
+                        &units,
+                        &self.badge_format,
+                        &D2D_RECT_F {
+                            left: center_x - 9.0,
+                            top: center_y - 8.0,
+                            right: center_x + 9.0,
+                            bottom: center_y + 8.0,
+                        },
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Network, volume and battery buttons: any of them opens Quick Settings,
     /// which is where Windows 11 puts Wi-Fi, Bluetooth and the sliders.
     fn draw_system_tray(&self, target: &ID2D1HwndRenderTarget) {
         if self.quicksettings_rect.right <= self.quicksettings_rect.left {
@@ -1523,7 +1751,8 @@ impl Taskbar {
         if self.search_rect.right > self.search_rect.left && contains(self.search_rect, x, y) {
             return Some(Hit::Search);
         }
-        if self.show_desktop_rect.right > self.show_desktop_rect.left
+        if crate::settings::current().show_desktop
+            && self.show_desktop_rect.right > self.show_desktop_rect.left
             && contains(self.show_desktop_rect, x, y)
         {
             return Some(Hit::ShowDesktop);
@@ -1533,7 +1762,10 @@ impl Taskbar {
                 return Some(Hit::Group(index));
             }
         }
-        if self.clock_rect.right > self.clock_rect.left && contains(self.clock_rect, x, y) {
+        if !crate::settings::current().hide_clock
+            && self.clock_rect.right > self.clock_rect.left
+            && contains(self.clock_rect, x, y)
+        {
             return Some(Hit::Clock);
         }
         if self.overflow_rect.right > self.overflow_rect.left && contains(self.overflow_rect, x, y)
@@ -1548,7 +1780,9 @@ impl Taskbar {
         {
             return Some(Hit::QuickSettings);
         }
-        if self.taskview_rect.right > self.taskview_rect.left && contains(self.taskview_rect, x, y)
+        if crate::settings::current().show_task_view
+            && self.taskview_rect.right > self.taskview_rect.left
+            && contains(self.taskview_rect, x, y)
         {
             return Some(Hit::TaskView);
         }
@@ -2072,6 +2306,31 @@ impl Taskbar {
     }
 
     /// Restores the bar when the cursor touches the screen edge.
+    /// Hides the bar while a fullscreen application owns the monitor, the way
+    /// Windows 11 does for games and video players.
+    unsafe fn update_fullscreen(&mut self) -> bool {
+        if !self.config.hide_fullscreen {
+            return false;
+        }
+        let active = monitor_is_fullscreen(self.monitor);
+        if active == self.fullscreen_hidden {
+            return false;
+        }
+        self.fullscreen_hidden = active;
+        if active {
+            crate::tooltip::hide();
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            crate::trace::line("taskbar: fullscreen app, bar hidden");
+        } else {
+            self.position();
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            refresh_bars();
+            crate::trace::line("taskbar: fullscreen ended, bar shown");
+        }
+        true
+    }
+
     unsafe fn autohide_tick(&mut self) {
         if !self.autohide {
             return;
@@ -2490,7 +2749,9 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 != context.monitor.0 {
+    if !context.all_monitors
+        && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 != context.monitor.0
+    {
         return BOOL(1);
     }
 
@@ -2739,6 +3000,36 @@ pub unsafe fn show_power_menu() {
     crate::menu::show(anchor, dpi, items, callback);
 }
 
+/// `--progress-demo`: reports progress for the first grouped window so the
+/// badge and the progress bar can be verified without a cooperating app.
+pub unsafe fn apply_progress_demo() {
+    let Some(hwnd) = existing_bar() else {
+        return;
+    };
+    let Some(taskbar) = state(hwnd) else {
+        return;
+    };
+    let Some(group) = taskbar
+        .groups
+        .iter()
+        .find(|group| !group.windows.is_empty())
+    else {
+        crate::trace::line("progress: nothing to attach the demo to");
+        return;
+    };
+    let target = group.windows[0].hwnd;
+    crate::progress::set(
+        target,
+        crate::progress::Progress {
+            completed: 30,
+            total: 100,
+            state: 1,
+            badge: Some("3".to_string()),
+        },
+    );
+    crate::trace::line(&format!("progress: demo on {:?}", target.0));
+}
+
 /// Re-enumerates windows on every bar.
 pub unsafe fn refresh_bars() {
     let targets: Vec<isize> =
@@ -2755,6 +3046,12 @@ pub unsafe fn refresh_bars() {
 
 /// Opens the notification panel from the first bar (used by the toast).
 pub unsafe fn open_notifications() {
+    toggle_notifications();
+}
+
+/// Same, exposed so `--panel-demo` and `--qs-demo` can show a flyout without
+/// a mouse (screen coordinates are DPI dependent, a CLI flag is not).
+pub unsafe fn toggle_notifications() {
     let Some(hwnd) = existing_bar() else {
         return;
     };
@@ -2764,6 +3061,21 @@ pub unsafe fn open_notifications() {
     let mut bar = RECT::default();
     if GetWindowRect(hwnd, &mut bar).is_ok() {
         crate::notify::toggle_panel(bar, taskbar.config.edge, GetDpiForWindow(hwnd));
+    }
+}
+
+/// Opens Quick Settings from the first bar, for `--qs-demo`.
+pub unsafe fn toggle_quick_settings() {
+    let Some(hwnd) = existing_bar() else {
+        return;
+    };
+    let Some(taskbar) = state(hwnd) else {
+        return;
+    };
+    let mut bar = RECT::default();
+    if GetWindowRect(hwnd, &mut bar).is_ok() {
+        crate::quicksettings::toggle(bar, taskbar.config.edge, GetDpiForWindow(hwnd));
+        crate::trace::line("quicksettings: demo toggle");
     }
 }
 
@@ -2862,7 +3174,11 @@ unsafe fn activate_window(target: HWND) {
 
 fn current_clock() -> String {
     let time = unsafe { GetLocalTime() };
-    format!("{:02}:{:02}", time.wHour, time.wMinute)
+    if crate::settings::current().clock_seconds {
+        format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+    } else {
+        format!("{:02}:{:02}", time.wHour, time.wMinute)
+    }
 }
 
 fn current_date() -> String {
@@ -2996,6 +3312,7 @@ pub unsafe extern "system" fn wndproc(
                     if taskbar.refresh_clock() {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    taskbar.update_fullscreen();
                     // Explorer re-shows its taskbar after some settings changes.
                     if taskbar.config.replace_native {
                         hide_native_taskbars();
@@ -3014,11 +3331,30 @@ pub unsafe extern "system" fn wndproc(
         }
         WM_APP_REFRESH => {
             REFRESH_PENDING.store(false, Ordering::Relaxed);
+            // Windows settings may have changed (watched key) or the Start menu
+            // may have written new pins; re-read both, then re-lay out.
+            let previous = crate::settings::current();
+            let settings = crate::settings::reload();
+            if settings != previous {
+                crate::trace::line(&format!(
+                    "settings: size={} centered={} taskview={} autotray={} seconds={} hideClock={}",
+                    settings.size_index,
+                    settings.centered,
+                    settings.show_task_view,
+                    settings.auto_tray,
+                    settings.clock_seconds,
+                    settings.hide_clock
+                ));
+            }
             if let Some(taskbar) = state(hwnd) {
-                if taskbar.refresh_windows() {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                taskbar.refresh_windows();
+                if settings.bar_height() != previous.bar_height()
+                    && !taskbar.config.height_from_flag
+                {
+                    taskbar.position();
                 }
             }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

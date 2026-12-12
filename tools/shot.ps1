@@ -7,6 +7,17 @@ param(
   [int]$Scale = 1
 )
 # Grabs a screen region (all monitors when width/height are 0) into a PNG.
+# The process is made per-monitor DPI aware first, so the numbers are physical
+# pixels on every monitor; a non-aware process gets virtualised coordinates and
+# captures the wrong area on a scaled display.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class DpiAware {
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+}
+'@
+[void][DpiAware]::SetProcessDpiAwarenessContext([IntPtr](-4))
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 if ($Width -le 0 -or $Height -le 0) {
