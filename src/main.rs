@@ -79,6 +79,14 @@ fn main() -> windows::core::Result<()> {
     trace::init();
     theme::refresh_flyout();
 
+    // `--restore-taskbar` is the escape hatch: it shows Explorer's bar again
+    // and exits, so a crash in replace mode never locks the user out.
+    if std::env::args().any(|argument| argument == "--restore-taskbar") {
+        let shown = unsafe { taskbar::force_show_native_taskbars() };
+        println!("RustShell: przywrocono {shown} natywnych paskow zadan");
+        return Ok(());
+    }
+
     let wallpaper = wallpaper::inspect();
     let wallpaper_broken = matches!(wallpaper.verdict, wallpaper::Verdict::Broken { .. });
     if wallpaper_broken {
@@ -181,6 +189,9 @@ fn main() -> windows::core::Result<()> {
         taskbar::sync_monitors();
         if taskbar::bar_count() == 0 {
             return Err(windows::core::Error::from_thread());
+        }
+        if taskbar::Config::from_args().replace_native {
+            taskbar::hide_native_taskbars();
         }
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
             Some(host),

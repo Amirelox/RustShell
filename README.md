@@ -75,3 +75,28 @@ Requires Windows 11 and a stable Rust toolchain.
 ```powershell
 cargo build --release
 ```
+
+## Replacing the Explorer taskbar
+
+```
+tools\replace-taskbar.ps1            # stop RustShell, start it with --replace
+tools\replace-taskbar.ps1 -Status    # which bars are visible, work area
+tools\replace-taskbar.ps1 -Restore   # show Explorer's bar again
+tools\install-autostart.ps1          # start RustShell --replace at logon
+tools\install-autostart.ps1 -Remove  # undo that
+```
+
+`--replace` hides `Shell_TrayWnd` and every `Shell_SecondaryTrayWnd` but leaves
+Explorer running, therefore the desktop, wallpaper, File Explorer and the shell
+dialogs keep working. Explorer keeps its 48 px appbar reservation while its bar
+is hidden (measured: work area `0,0-1920,1032`), so the bar docks to the bottom
+edge of the monitor and maximised windows stop exactly above it — no
+`SPI_SETWORKAREA` hack and no second appbar.
+
+If RustShell is killed hard (Task Manager) the native bar stays hidden;
+`rustshell.exe --restore-taskbar` shows it again. A normal exit restores it
+automatically.
+
+Other flags: `--overlay` (float above Explorer's bar), `--top`, `--auto-hide`,
+`--height=<dip>`, `--theme=dark|light|auto`, `--fix-wallpaper`,
+`--tray-demo=N` / `--tray-demo-hidden=N`, `--notify-demo`.

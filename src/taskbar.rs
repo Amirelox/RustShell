@@ -114,6 +114,7 @@ thread_local! {
         reserve_space: true,
         height_dips: BASE_HEIGHT_DIPS,
         auto_hide: false,
+        replace_native: false,
     }) };
     static POSITIONING: Cell<bool> = const { Cell::new(false) };
 }
@@ -124,6 +125,7 @@ pub struct Config {
     pub reserve_space: bool,
     pub height_dips: f32,
     pub auto_hide: bool,
+    pub replace_native: bool,
 }
 
 impl Default for Config {
@@ -133,6 +135,7 @@ impl Default for Config {
             reserve_space: true,
             height_dips: BASE_HEIGHT_DIPS,
             auto_hide: false,
+            replace_native: false,
         }
     }
 }
@@ -145,6 +148,13 @@ impl Config {
                 "--top" => config.edge = ABE_TOP,
                 "--overlay" => config.reserve_space = false,
                 "--auto-hide" => config.auto_hide = true,
+                // Explorer keeps its appbar reservation while its bar is only
+                // hidden, so the strip below the work area is already free:
+                // never register a second appbar on top of it.
+                "--replace" => {
+                    config.replace_native = true;
+                    config.reserve_space = false;
+                }
                 _ => {
                     if let Some(value) = arg.strip_prefix("--height=") {
                         if let Ok(height) = value.parse::<f32>() {
@@ -456,10 +466,16 @@ impl Taskbar {
 
         // The work area already excludes every registered appbar, this one
         // included. Add our own strip back so repeated calls stay idempotent.
-        let mut base = info.rcWork;
+        // In replace mode there is no appbar of ours: the strip Explorer still
+        // reserves below the work area is exactly where our bar belongs.
+        let mut base = if self.config.replace_native {
+            info.rcMonitor
+        } else {
+            info.rcWork
+        };
         let mut current = RECT::default();
         let current_rect_known = GetWindowRect(self.hwnd, &mut current).is_ok();
-        if current_rect_known {
+        if current_rect_known && !self.config.replace_native {
             let current_height = current.bottom - current.top;
             let current_width = current.right - current.left;
             match self.config.edge {
@@ -2191,6 +2207,8 @@ impl Drop for Taskbar {
             });
             if last {
                 remove_hooks();
+                // Never leave the user without a taskbar when the shell exits.
+                show_native_taskbars();
             }
             if self.timer != 0 {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ID);
@@ -2235,6 +2253,90 @@ unsafe fn close_all_bars() {
     for target in bars {
         let _ = DestroyWindow(HWND(target as *mut _));
     }
+}
+
+// Explorer's taskbar windows we hid, so they can be restored on exit.
+thread_local! {
+    static NATIVE_BARS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn collect_native_bar(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let mut class = [0u16; 64];
+    let length = GetClassNameW(hwnd, &mut class);
+    if length <= 0 {
+        return BOOL(1);
+    }
+    let name = String::from_utf16_lossy(&class[..length as usize]);
+    if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+        // Remember it for the restore on exit, but hide it every time it comes
+        // back: Explorer re-shows the secondary bars whenever the primary one
+        // changes state.
+        let known = NATIVE_BARS.with(|bars| {
+            let mut bars = bars.borrow_mut();
+            if bars.contains(&hwnd) {
+                true
+            } else {
+                bars.push(hwnd);
+                false
+            }
+        });
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            if !known {
+                crate::trace::line(&format!("replace: hid native bar {hwnd:?} ({name})"));
+            }
+        }
+    }
+    BOOL(1)
+}
+
+/// Hides Explorer's taskbar and every secondary bar. Idempotent and cheap
+/// enough to run from the once-per-second tick: it only touches a bar that is
+/// visible again (Explorer re-shows it after a settings change).
+pub unsafe fn hide_native_taskbars() {
+    let _ = EnumWindows(Some(collect_native_bar), LPARAM(0));
+}
+
+/// Brings Explorer's taskbar back. Called when the shell exits, so a crash of
+/// our process never leaves the user without a bar.
+pub unsafe fn show_native_taskbars() {
+    let bars: Vec<HWND> = NATIVE_BARS.with(|bars| bars.borrow_mut().drain(..).collect());
+    for hwnd in &bars {
+        if IsWindow(Some(*hwnd)).as_bool() {
+            let _ = ShowWindow(*hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    if !bars.is_empty() {
+        crate::trace::line(&format!("replace: restored {} native bar(s)", bars.len()));
+    }
+}
+
+/// Shows every Explorer taskbar on the machine, even one hidden by an earlier
+/// process that died. Backs `--restore-taskbar`.
+pub unsafe fn force_show_native_taskbars() -> usize {
+    NATIVE_BARS.with(|bars| bars.borrow_mut().clear());
+    let mut shown = 0usize;
+    let mut after = HWND::default();
+    while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("Shell_TrayWnd"), PCWSTR::null()) {
+        if ShowWindow(hwnd, SW_SHOWNOACTIVATE).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            shown += 1;
+        }
+        after = hwnd;
+    }
+    let mut after = HWND::default();
+    while let Ok(hwnd) = FindWindowExW(
+        None,
+        Some(after),
+        w!("Shell_SecondaryTrayWnd"),
+        PCWSTR::null(),
+    ) {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            shown += 1;
+        }
+        after = hwnd;
+    }
+    shown
 }
 
 unsafe fn install_hooks() {
@@ -2893,6 +2995,10 @@ pub unsafe extern "system" fn wndproc(
                 if let Some(taskbar) = state(hwnd) {
                     if taskbar.refresh_clock() {
                         let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    // Explorer re-shows its taskbar after some settings changes.
+                    if taskbar.config.replace_native {
+                        hide_native_taskbars();
                     }
                 }
             } else if wparam.0 == PREVIEW_TIMER {
