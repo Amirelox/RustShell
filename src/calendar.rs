@@ -96,43 +96,43 @@ const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("pl-PL");
 
 const MONTHS: [&str; 12] = [
-    "styczeń",
-    "luty",
-    "marzec",
-    "kwiecień",
-    "maj",
-    "czerwiec",
-    "lipiec",
-    "sierpień",
-    "wrzesień",
-    "październik",
-    "listopad",
-    "grudzień",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 const MONTHS_GENITIVE: [&str; 12] = [
-    "stycznia",
-    "lutego",
-    "marca",
-    "kwietnia",
-    "maja",
-    "czerwca",
-    "lipca",
-    "sierpnia",
-    "września",
-    "października",
-    "listopada",
-    "grudnia",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 const WEEKDAYS: [&str; 7] = [
-    "poniedziałek",
-    "wtorek",
-    "środa",
-    "czwartek",
-    "piątek",
-    "sobota",
-    "niedziela",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
 ];
-const WEEKDAYS_SHORT: [&str; 7] = ["Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd"];
+pub const WEEKDAYS_SHORT: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 static CALENDAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -147,23 +147,23 @@ pub fn is_open() -> bool {
 }
 
 /// Civil date helpers (days counted from 1970-01-01).
-/// Polish month name for a 1-based month index.
+/// Month name for a 1-based month index.
 pub fn month_name(month: u32) -> &'static str {
     MONTHS[(month.clamp(1, 12) - 1) as usize]
 }
 
-/// Polish genitive month name, as used in dates ("11 grudnia").
+/// Month name inside a date ("11 December").
 pub fn month_name_genitive(month: u32) -> &'static str {
     MONTHS_GENITIVE[(month.clamp(1, 12) - 1) as usize]
 }
 
-/// Polish weekday name for a date, e.g. "piątek".
+/// Weekday name for a date, e.g. "Friday".
 pub fn weekday_name(year: i32, month: u32, day: u32) -> &'static str {
     WEEKDAYS[weekday(days_from_civil(year, month, day))]
 }
 
 /// Long date the way the Windows clock tooltip shows it:
-/// "piątek, 11 grudnia 2026".
+/// "Friday, 11 December 2026".
 pub fn long_date(year: i32, month: u32, day: u32) -> String {
     format!(
         "{}, {} {} {}",

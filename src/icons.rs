@@ -148,7 +148,7 @@ mod tests {
             let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
             let key = format!("{windir}\\System32\\notepad.exe").to_lowercase();
             let first = for_file(&key);
-            assert!(first.is_some(), "brak ikony dla {key}");
+            assert!(first.is_some(), "no icon for {key}");
             let second = for_file(&key);
             assert_eq!(first, second, "ikona nie zostala zcache'owana");
             assert_eq!(cached_count(), 1);

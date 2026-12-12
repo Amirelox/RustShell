@@ -95,7 +95,7 @@ const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("pl-PL");
 
-const TITLE_EMPTY: &str = "Brak powiadomień";
+const TITLE_EMPTY: &str = "No notifications";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CalendarHit {
@@ -148,8 +148,8 @@ fn current_year() -> i32 {
 fn current_month() -> u32 {
     crate::calendar::today().1
 }
-const TITLE_HEADER: &str = "Powiadomienia";
-const CLEAR_LABEL: &str = "Wyczyść wszystko";
+const TITLE_HEADER: &str = "Notifications";
+const CLEAR_LABEL: &str = "Clear all";
 
 #[derive(Clone)]
 pub struct Entry {
@@ -208,7 +208,7 @@ fn now_seconds() -> u64 {
 pub unsafe fn push(title: &str, body: &str) {
     let entry = Entry {
         title: if title.trim().is_empty() {
-            "Powiadomienie".to_string()
+            "Notification".to_string()
         } else {
             title.trim().to_string()
         },
@@ -235,11 +235,11 @@ pub fn relative_time(time: u64) -> String {
     let now = now_seconds();
     let delta = now.saturating_sub(time);
     match delta {
-        0..=59 => "teraz".to_string(),
-        60..=3599 => format!("{} min", delta / 60),
-        3600..=86_399 => format!("{} godz", delta / 3600),
-        86_400..=172_799 => "wczoraj".to_string(),
-        _ => format!("{} dni", delta / 86_400),
+        0..=59 => "now".to_string(),
+        60..=3599 => format!("{} min ago", delta / 60),
+        3600..=86_399 => format!("{} h ago", delta / 3600),
+        86_400..=172_799 => "yesterday".to_string(),
+        _ => format!("{} days ago", delta / 86_400),
     }
 }
 
@@ -716,10 +716,7 @@ impl Panel {
         }
 
         let weekday_top = month_top + CALENDAR_HEADER;
-        for (index, label) in ["Pn", "Wt", "Sr", "Cz", "Pt", "So", "Nd"]
-            .iter()
-            .enumerate()
-        {
+        for (index, label) in crate::calendar::WEEKDAYS_SHORT.iter().enumerate() {
             let glyphs: Vec<u16> = label.encode_utf16().collect();
             if let Some(brush) = self.muted.as_ref() {
                 target.DrawText(
@@ -798,12 +795,12 @@ impl Panel {
 
         let footer = focus_rect(size);
         if focus_active() {
-            let mut label = String::from("Skupienie aktywne");
+            let mut label = String::from("Focus active");
             label.push(' ');
             label.push('\u{2022}');
             label.push_str(&format!(" {} min ", focus_minutes_left()));
             label.push('\u{2014}');
-            label.push_str(" kliknij, aby zakończyć");
+            label.push_str(" click to stop");
             let units: Vec<u16> = label.encode_utf16().collect();
             if let Some(brush) = self.accent.as_ref() {
                 target.DrawText(
@@ -841,7 +838,7 @@ impl Panel {
                     );
                 }
             }
-            let label: Vec<u16> = format!("Skupienie {} min", self.focus_minutes)
+            let label: Vec<u16> = format!("Focus {} min", self.focus_minutes)
                 .encode_utf16()
                 .collect();
             if let Some(brush) = self.muted.as_ref() {
@@ -1069,7 +1066,7 @@ impl Panel {
 
         self.draw_calendar(&target, size);
 
-        // "Wyczyść wszystko" lives in the list header, as in Windows 11.
+        // "Clear all" lives in the list header, as in Windows 11.
         let footer = clear_rect(size);
         if self.hovered_clear {
             if let Some(hover) = &self.hover {
@@ -1602,11 +1599,11 @@ mod tests {
     #[test]
     fn relative_time_buckets() {
         let now = now_seconds();
-        assert_eq!(relative_time(now), "teraz");
-        assert_eq!(relative_time(now - 120), "2 min");
-        assert_eq!(relative_time(now - 7200), "2 godz");
-        assert_eq!(relative_time(now - 90_000), "wczoraj");
-        assert_eq!(relative_time(now - 3 * 86_400), "3 dni");
+        assert_eq!(relative_time(now), "now");
+        assert_eq!(relative_time(now - 120), "2 min ago");
+        assert_eq!(relative_time(now - 7200), "2 h ago");
+        assert_eq!(relative_time(now - 90_000), "yesterday");
+        assert_eq!(relative_time(now - 3 * 86_400), "3 days ago");
     }
 
     #[test]

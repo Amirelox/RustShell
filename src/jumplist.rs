@@ -9,7 +9,8 @@
 //! application's executable. That is exactly the data Explorer shows and it
 //! needs no undocumented interfaces.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -150,7 +151,89 @@ unsafe fn display_name(link: &Path) -> String {
 }
 
 /// Recent documents for `exe` (lowercase file name), newest first, capped.
+/// Cached jump lists, keyed by executable name.
+///
+/// Building a list touches every `.lnk` in the Recent folder and resolves one
+/// COM association per candidate, which took long enough to be felt when the
+/// context menu opened. The cache makes the menu instant; `prefetch()` fills it
+/// in the background so the first right-click is fast too.
+pub fn cached_recent(exe: &str, limit: usize) -> Vec<Recent> {
+    if let Some(hit) = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.get(exe).map(|entry| {
+            let age = entry.built.elapsed();
+            let stale = age.as_secs() >= CACHE_TTL_SECS;
+            (entry.items.clone(), stale)
+        })
+    }) {
+        let (items, stale) = hit;
+        if stale {
+            prefetch(exe);
+        }
+        return items.into_iter().take(limit).collect();
+    }
+    // Nothing cached yet: kick off a background build and return an empty list
+    // rather than blocking the menu for a second.
+    prefetch(exe);
+    Vec::new()
+}
+
+struct CacheEntry {
+    items: Vec<Recent>,
+    built: std::time::Instant,
+}
+
+thread_local! {
+    static CACHE: RefCell<HashMap<String, CacheEntry>> = RefCell::new(HashMap::new());
+    static PENDING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// Builds (or refreshes) the jump list for `exe` in a background thread.
+/// True when the cached list for `exe` is missing or older than the TTL.
+///
+/// Callers use this instead of `prefetch` so a repaint triggered by a finished
+/// prefetch does not queue another one forever.
+pub fn needs_prefetch(exe: &str) -> bool {
+    CACHE.with(|cache| match cache.borrow().get(exe) {
+        Some(entry) => entry.built.elapsed().as_secs() >= CACHE_TTL_SECS,
+        None => true,
+    })
+}
+
+pub fn prefetch(exe: &str) {
+    let exe = exe.to_string();
+    let already = PENDING.with(|pending| !pending.borrow_mut().insert(exe.clone()));
+    if already {
+        return;
+    }
+    std::thread::spawn(move || {
+        let items = recent_documents_uncached(&exe, CACHE_LIMIT);
+        CACHE.with(|cache| {
+            cache.borrow_mut().insert(
+                exe.clone(),
+                CacheEntry {
+                    items,
+                    built: std::time::Instant::now(),
+                },
+            );
+        });
+        PENDING.with(|pending| {
+            pending.borrow_mut().remove(&exe);
+        });
+        crate::taskbar::repaint_bars_async();
+    });
+}
+
+/// How long a cached jump list stays fresh.
+const CACHE_TTL_SECS: u64 = 300;
+const CACHE_LIMIT: usize = 6;
+
+#[allow(dead_code)] // kept for synchronous callers and the tests
 pub fn recent_documents(exe: &str, limit: usize) -> Vec<Recent> {
+    recent_documents_uncached(exe, limit)
+}
+
+fn recent_documents_uncached(exe: &str, limit: usize) -> Vec<Recent> {
     let Some(folder) = recent_folder() else {
         return Vec::new();
     };
@@ -252,7 +335,7 @@ mod tests {
         // `.txt` always has a handler on Windows; the exact handler differs
         // between machines, so only require *some* answer.
         let handler = handler_for("txt");
-        assert!(handler.is_some(), "brak skojarzenia dla .txt");
+        assert!(handler.is_some(), "no handler for .txt");
         let handler = handler.unwrap().to_lowercase();
         assert!(
             handler.ends_with(".exe"),

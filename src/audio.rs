@@ -227,7 +227,7 @@ mod tests {
                 let muted = crate::audio::muted();
                 (volume, muted)
             }) else {
-                eprintln!("brak urzadzenia audio - pomijam test");
+                eprintln!("no audio device - skipping the test");
                 return;
             };
 

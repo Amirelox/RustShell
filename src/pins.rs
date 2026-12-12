@@ -74,6 +74,24 @@ pub struct Pins {
     pub taskbar: Vec<Entry>,
 }
 
+/// Names written by older builds in Polish; the store keeps the user's pins,
+/// so the display name is translated on load instead of resetting them.
+pub fn localize(name: &str) -> String {
+    match name {
+        "Eksplorator plików" => "File Explorer".to_string(),
+        "Notatnik" => "Notepad".to_string(),
+        "Kalkulator" => "Calculator".to_string(),
+        "Menedżer zadań" => "Task Manager".to_string(),
+        "Ustawienia" => "Settings".to_string(),
+        "Wiersz polecenia" => "Command Prompt".to_string(),
+        "Wiersz polecenia (Administrator)" => "Command Prompt (Admin)".to_string(),
+        "Panel sterowania" => "Control Panel".to_string(),
+        "Menedżer urządzeń" => "Device Manager".to_string(),
+        "Zarządzanie komputerem" => "Computer Management".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn sanitize(value: &str) -> String {
     value
         .chars()
@@ -99,14 +117,14 @@ pub fn defaults() -> Vec<Entry> {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
     let system32 = format!("{windir}\\System32");
     let candidates = [
-        ("Eksplorator plików", format!("{windir}\\explorer.exe")),
+        ("File Explorer", format!("{windir}\\explorer.exe")),
         ("Terminal", format!("{system32}\\WindowsTerminal.exe")),
-        ("Notatnik", format!("{system32}\\notepad.exe")),
-        ("Kalkulator", format!("{system32}\\calc.exe")),
-        ("Menedżer zadań", format!("{system32}\\Taskmgr.exe")),
-        ("Ustawienia", "ms-settings:".to_string()),
+        ("Notepad", format!("{system32}\\notepad.exe")),
+        ("Calculator", format!("{system32}\\calc.exe")),
+        ("Task Manager", format!("{system32}\\Taskmgr.exe")),
+        ("Settings", "ms-settings:".to_string()),
         ("Panel sterowania", "control.exe".to_string()),
-        ("Wiersz polecenia", format!("{system32}\\cmd.exe")),
+        ("Command Prompt", format!("{system32}\\cmd.exe")),
     ];
 
     let mut entries = Vec::new();
@@ -156,13 +174,13 @@ impl Pins {
             }
             match kind {
                 "P" => pins.pinned.push(Entry {
-                    name: name.to_string(),
+                    name: localize(name),
                     path: path.to_string(),
                     launches: 0,
                     last_used: 0,
                 }),
                 "T" => pins.taskbar.push(Entry {
-                    name: name.to_string(),
+                    name: localize(name),
                     path: path.to_string(),
                     launches: 1,
                     last_used: 0,
@@ -330,20 +348,20 @@ mod tests {
     #[test]
     fn roundtrips_pins_and_recent() {
         let mut pins = Pins::default();
-        pins.pin("Notatnik", "C:\\Windows\\System32\\notepad.exe");
-        pins.pin("Kalkulator", "C:\\Windows\\System32\\calc.exe");
-        pins.record("Notatnik", "C:\\Windows\\System32\\notepad.exe", 100);
+        pins.pin("Notepad", "C:\\Windows\\System32\\notepad.exe");
+        pins.pin("Calculator", "C:\\Windows\\System32\\calc.exe");
+        pins.record("Notepad", "C:\\Windows\\System32\\notepad.exe", 100);
 
         let text = pins.render();
         let restored = Pins::parse(&text);
         assert_eq!(restored.pinned.len(), 2);
         assert_eq!(restored.recent.len(), 1);
-        assert_eq!(restored.recent[0].name, "Notatnik");
+        assert_eq!(restored.recent[0].name, "Notepad");
         assert_eq!(restored.recent[0].launches, 1);
         assert_eq!(restored.recent[0].last_used, 100);
         assert!(restored.is_pinned("c:\\windows\\system32\\NOTEPAD.exe"));
 
-        pins.record("Notatnik", "C:\\Windows\\System32\\notepad.exe", 101);
+        pins.record("Notepad", "C:\\Windows\\System32\\notepad.exe", 101);
         assert_eq!(pins.recent[0].launches, 2);
         assert_eq!(pins.recent[0].last_used, 101);
     }
@@ -411,6 +429,15 @@ mod tests {
             restored.pinned.is_empty(),
             "taskbar pins must not touch start pins"
         );
+    }
+
+    #[test]
+    fn localizes_names_written_by_older_builds() {
+        assert_eq!(localize("Eksplorator plików"), "File Explorer");
+        assert_eq!(localize("Notatnik"), "Notepad");
+        assert_eq!(localize("Firefox"), "Firefox");
+        let pins = Pins::parse("P\tKalkulator\tc:\\\\calc.exe\n");
+        assert_eq!(pins.pinned[0].name, "Calculator");
     }
 
     #[test]

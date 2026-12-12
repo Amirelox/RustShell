@@ -55,6 +55,99 @@ const RECENT_COLUMNS: usize = 3;
 const APP_CACHE_MILLIS: u64 = 300_000;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 const FOOTER_HEIGHT: f32 = 56.0;
+/// Small tabs above the list: Home / All apps / Categories.
+const TABS_HEIGHT: f32 = 28.0;
+const TAB_WIDTH: f32 = 96.0;
+const CATEGORY_COLUMNS: usize = 2;
+const CATEGORY_HEIGHT: f32 = 64.0;
+
+/// Categories offered in the "Categories" view, in display order.
+pub const CATEGORY_NAMES: [&str; 8] = [
+    "Productivity",
+    "Development",
+    "Media",
+    "Games",
+    "Web & social",
+    "Utilities",
+    "Docs & help",
+    "Other",
+];
+
+/// Keywords used by `category_of`, in match order: the first category that
+/// matches wins, so the most specific words sit at the top. Entries are matched
+/// against the lowercased "name + shortcut path" of an app; both English and the
+/// Polish names Windows gives its own inbox apps are listed.
+const CATEGORY_WORDS: [&[&str]; 8] = [
+    // 0 - Productivity
+    &[
+        "word", "excel", "powerpoint", "onenote", "office", "libreoffice", "acrobat", "pdf",
+        "calendar", "kalendarz", "todo", "notion", "obsidian", "evernote", "trello", "asana",
+        "clickup", "planner", "visio", "publisher", "invoice", "ksiegow", "księgow", "crm",
+        "erp", "notes", "notatnik", "sticky",
+    ],
+    // 1 - Development
+    &[
+        "visual studio", "vs code", "vscode", "jetbrains", "intellij", "pycharm", "webstorm",
+        "rider", "github", "git\\", "git bash", "git cmd", "powershell", "terminal", "cmd.exe",
+        "wiersz polecenia", "python", "rustup", "cargo", "node.js", "nodejs", "unity", "unreal",
+        "android studio", "postman", "docker", "wireshark", "developer", "notepad++", "sublime",
+        "neovim", "vim", "emacs", "godot", "gamemaker", "matlab", "rstudio", "jupyter",
+        "anaconda", "mingw", "msys", "cmake", "ninja", "arduino", "\\sdk", "adb",
+    ],
+    // 2 - Media
+    &[
+        "vlc", "spotify", "obs", "audacity", "reaper", "fl studio", "ableton", "adobe",
+        "photoshop", "illustrator", "premiere", "after effects", "lightroom", "da vinci",
+        "resolve", "handbrake", "ffmpeg", "kdenlive", "gimp", "inkscape", "krita", "blender",
+        "media player", "movies", "music", "photo", "zdjec", "zdjęc", "paint", "clipchamp",
+        "capcut", "xnview", "irfanview", "foobar", "mpc-hc", "potplayer", "aimp", "winamp",
+        "guitar pro", "muse", "voicemod", "equalizer", "codec", "streamlabs", "camera",
+        "aparat", "dzwiek", "dźwięk", "sound", "capture", "serum", "kontakt", "omnisphere",
+    ],
+    // 3 - Games
+    &[
+        "steam", "epic games", "riot", "league of legends", "valorant", "battle.net", "ubisoft",
+        "rockstar", "gog", "minecraft", "roblox", "xbox", "forza", "counter-strike", "cs2",
+        "deadlock", "beamng", "fivem", "prism launcher", "modrinth", "curseforge", "emulator",
+        "ryujinx", "yuzu", "playnite", "ea app", "\\games\\", "launcher", "tactics",
+        "relmaged", "blitz", "royale", "honor", "cheats",
+    ],
+    // 4 - Web & social
+    &[
+        "chrome", "brave", "firefox", "edge", "opera", "vivaldi", "discord", "teams", "slack",
+        "zoom", "whatsapp", "telegram", "signal", "skype", "outlook", "thunderbird", "mail",
+        "poczta", "messenger", "reddit", "twitter", "linkedin", "facebook",
+    ],
+    // 5 - Utilities
+    &[
+        "settings", "ustawienia", "control panel", "task manager", "menedzer", "menedżer",
+        "calculator", "kalkulator", "explorer", "eksplorator", "snipping", "zrzut ekranu",
+        "store", "sklep", "manager", "tool", "narzedzia", "narzędzia", "7-zip", "winrar",
+        "everything", "powertoys", "sysinternals", "process hacker", "ccleaner", "malwarebytes",
+        "nvidia", "\\\\amd\\\\", "advanced micro devices", "\\\\intel", "driver", "backup",
+        "antivirus", "defender", "firewall",
+        "disk", "partition", "registry", "character map", "magnifier", "narrator",
+        "defragment", "uninstall", "update", "aktualizac", "java", "font", "monitor",
+        "screenshot",
+    ],
+    // 6 - Docs & help
+    &[
+        "manual", "user guide", "guide", "instruction", "readme", "documentation",
+        "legal information", "documents", "website", "web site", "release notes",
+        "changelog", "help", "faq", "tutorial",
+    ],
+    // 7 - Other: everything that matched nothing above.
+    &[],
+];
+
+/// Which of the three Start views is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    Home,
+    AllApps,
+    Categories,
+    Category(usize),
+}
 const AVATAR_RADIUS: f32 = 15.0;
 const POWER_WIDTH: f32 = 40.0;
 
@@ -99,10 +192,11 @@ const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
 const LOCALE: PCWSTR = w!("pl-PL");
-const HINT: &str = "Szukaj aplikacji…";
-const EMPTY_HINT: &str = "Brak wyników";
-const PINNED_LABEL: &str = "PRZYPIĘTE";
-const RECENT_LABEL: &str = "OSTATNIE";
+const HINT: &str = "Search apps…";
+const EMPTY_HINT: &str = "No results";
+const EMPTY_RECENT: &str = "Apps you launch will appear here";
+const PINNED_LABEL: &str = "PINNED";
+const RECENT_LABEL: &str = "RECENT";
 
 static LAUNCHER_HWND: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -337,8 +431,13 @@ pub struct Launcher {
     user_name: String,
     user_initials: String,
     power_hover: bool,
+    view: View,
+    tab_hovered: Option<usize>,
+    category_hovered: Option<usize>,
     slots: Vec<Slot>,
     headers: Vec<(f32, &'static str)>,
+    /// Y position of the "nothing here yet" line, set only when Recent is empty.
+    empty_hint: Option<f32>,
     tile_format: IDWriteTextFormat,
     section_format: IDWriteTextFormat,
 }
@@ -390,8 +489,12 @@ impl Launcher {
             user_name: user_name(),
             user_initials: initials(&user_name()),
             power_hover: false,
+            view: View::Home,
+            tab_hovered: None,
+            category_hovered: None,
             slots: Vec::new(),
             headers: Vec::new(),
+            empty_hint: None,
             tile_format,
             section_format,
         };
@@ -513,10 +616,118 @@ impl Launcher {
         self.recent_notes.truncate(MAX_RECENT_SHOWN);
     }
 
+    /// Classifies an application into one of `CATEGORY_NAMES`.
+    fn category_of(app: &AppEntry) -> usize {
+        // `path_text` is the shortcut path, so it carries the Start Menu folder
+        // ("Steam", "Java", "Administrative Tools", ...) as well as the vendor
+        // folder the target lives in. Matching name and path together keeps far
+        // fewer entries in "Other" than looking at the display name alone.
+        let haystack = format!("{} {}", app.name, app.path_text).to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| haystack.contains(word));
+        for (category, words) in CATEGORY_WORDS.iter().enumerate() {
+            if has(words) {
+                return category;
+            }
+        }
+        CATEGORY_NAMES.len() - 1
+    }
+
+    /// Indices of every app in `CATEGORY_NAMES[index]`, alphabetical.
+    fn apps_in_category(&self, index: usize) -> Vec<usize> {
+        self.apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| Self::category_of(app) == index)
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    fn category_count(&self, index: usize) -> usize {
+        self.apps
+            .iter()
+            .filter(|app| Self::category_of(app) == index)
+            .count()
+    }
+
+    /// Rectangle of the tab `index` (0 = Home, 1 = All apps, 2 = Categories).
+    fn tab_rect(&self, size: D2D_SIZE_F, index: usize) -> D2D_RECT_F {
+        let right = size.width - PADDING;
+        let left = right - TAB_WIDTH * 3.0 - 8.0 * 2.0 + index as f32 * (TAB_WIDTH + 8.0);
+        D2D_RECT_F {
+            left,
+            top: PADDING + 6.0,
+            right: left + TAB_WIDTH,
+            bottom: PADDING + 6.0 + TABS_HEIGHT,
+        }
+    }
+
+    /// Category card `index` in the Categories view (two columns).
+    fn category_rect(&self, size: D2D_SIZE_F, index: usize) -> D2D_RECT_F {
+        let gap = 10.0;
+        let width = (size.width - PADDING * 2.0 - gap) / CATEGORY_COLUMNS as f32;
+        let column = index % CATEGORY_COLUMNS;
+        let row = index / CATEGORY_COLUMNS;
+        let left = PADDING + column as f32 * (width + gap);
+        let top = LIST_TOP + TABS_HEIGHT + 12.0 + row as f32 * (CATEGORY_HEIGHT + gap);
+        D2D_RECT_F {
+            left,
+            top,
+            right: left + width,
+            bottom: top + CATEGORY_HEIGHT,
+        }
+    }
+
+    fn category_at(&self, size: D2D_SIZE_F, x: f32, y: f32) -> Option<usize> {
+        (0..CATEGORY_NAMES.len())
+            .find(|index| contains_rect(self.category_rect(size, *index), x, y))
+    }
+
+    fn tab_at(&self, size: D2D_SIZE_F, x: f32, y: f32) -> Option<usize> {
+        (0..3).find(|index| contains_rect(self.tab_rect(size, *index), x, y))
+    }
+
+    /// Switches view and rebuilds whatever list that view needs.
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.scroll = 0;
+        self.selection = 0;
+        self.rebuild_view_list();
+    }
+
+    /// Fills `filtered` for the list-backed views (All apps, one category).
+    fn rebuild_view_list(&mut self) {
+        match self.view {
+            View::AllApps => {
+                self.filtered = (0..self.apps.len()).collect();
+            }
+            View::Category(index) => {
+                self.filtered = self.apps_in_category(index);
+            }
+            _ => {
+                self.rebuild_filtered();
+            }
+        }
+    }
+
+    /// Letter shown at the top of the visible list: the first character of the
+    /// topmost row, so a long list still reads as alphabetised.
+    fn sticky_letter(&self) -> Option<String> {
+        if self.view != View::AllApps || self.filtered.is_empty() {
+            return None;
+        }
+        let index = *self.filtered.get(self.scroll)?;
+        self.apps[index]
+            .name
+            .chars()
+            .next()
+            .map(|letter| letter.to_uppercase().to_string())
+    }
+
     /// Lays out the idle (`query` empty) view: pinned tiles, then recent rows.
     fn layout_sections(&mut self) {
         self.slots.clear();
         self.headers.clear();
+        self.empty_hint = None;
 
         let width = if self.last_size.width > 0.0 {
             self.last_size.width
@@ -553,7 +764,10 @@ impl Launcher {
 
         let recent = std::mem::take(&mut self.recent_indices);
         let notes = std::mem::take(&mut self.recent_notes);
-        if !recent.is_empty() {
+        if recent.is_empty() {
+            self.headers.push((y, RECENT_LABEL));
+            self.empty_hint = Some(y + SECTION_HEADER);
+        } else {
             self.headers.push((y, RECENT_LABEL));
             y += SECTION_HEADER;
             let column_width = (width - PADDING * 2.0) / RECENT_COLUMNS as f32;
@@ -666,24 +880,24 @@ impl Launcher {
         let taskbar_pinned = self.pins.is_taskbar_pinned(&path);
         let pinnable = path.to_lowercase().ends_with(".exe");
         let taskbar_label = if !pinnable {
-            "Przypnij do paska zadań (tylko aplikacje klasyczne)"
+            "Pin to taskbar (desktop apps only)"
         } else if taskbar_pinned {
-            "Odepnij od paska zadań"
+            "Unpin from taskbar"
         } else {
-            "Przypnij do paska zadań"
+            "Pin to taskbar"
         };
         let items = vec![
             crate::menu::Item::new(if pinned_now {
-                "Odepnij od Start"
+                "Unpin from Start"
             } else {
-                "Przypnij do Start"
+                "Pin to Start"
             }),
             if pinnable {
                 crate::menu::Item::new(taskbar_label)
             } else {
                 crate::menu::Item::disabled(taskbar_label)
             },
-            crate::menu::Item::new("Uruchom").with_separator(),
+            crate::menu::Item::new("Open").with_separator(),
         ];
 
         let hwnd = self.hwnd;
@@ -732,6 +946,21 @@ impl Launcher {
     }
 
     fn rebuild_filtered(&mut self) {
+        // Searching always looks through every app, whatever view was open.
+        if !self.query.is_empty() {
+            self.filtered = self
+                .apps
+                .iter()
+                .enumerate()
+                .filter(|(_, app)| app.name.to_lowercase().contains(&self.query.to_lowercase()))
+                .map(|(index, _)| index)
+                .collect();
+            if self.selection >= self.filtered.len() {
+                self.selection = self.filtered.len().saturating_sub(1);
+            }
+            self.clamp_scroll();
+            return;
+        }
         let query = self.query.to_lowercase();
         self.filtered = self
             .apps
@@ -747,7 +976,7 @@ impl Launcher {
     }
 
     fn visible_items(&self) -> usize {
-        let available = (self.last_size.height - LIST_TOP - PADDING).max(0.0);
+        let available = (self.last_size.height - LIST_TOP - PADDING - FOOTER_HEIGHT).max(0.0);
         (available / ITEM_HEIGHT).floor() as usize
     }
 
@@ -773,8 +1002,11 @@ impl Launcher {
         if self.last_size.height <= 0.0 {
             return None;
         }
-        if self.query.is_empty() {
+        if self.query.is_empty() && self.view == View::Home {
             return self.slot_at(x, y);
+        }
+        if self.query.is_empty() && self.view == View::Categories {
+            return None;
         }
         if y < LIST_TOP || self.filtered.is_empty() {
             return None;
@@ -792,7 +1024,7 @@ impl Launcher {
     }
 
     unsafe fn launch_selected(&mut self) {
-        if self.query.is_empty() {
+        if self.query.is_empty() && self.view == View::Home {
             if let Some(index) = self.slots.get(self.selection).map(|slot| slot.app) {
                 self.launch_index(index);
             }
@@ -921,12 +1153,20 @@ impl Launcher {
             target.FillRectangle(&separator, border);
         }
 
+        self.draw_tabs(&target, size);
+
         let mut jobs: Vec<IconJob> = Vec::new();
-        if self.query.is_empty() {
-            self.layout_sections();
-            self.draw_sections(&target, size, &mut jobs);
-        } else {
+        if !self.query.is_empty() {
             self.draw_results(&target, size, &mut jobs);
+        } else {
+            match self.view {
+                View::Home => {
+                    self.layout_sections();
+                    self.draw_sections(&target, size, &mut jobs);
+                }
+                View::Categories => self.draw_categories(&target, size),
+                View::AllApps | View::Category(_) => self.draw_results(&target, size, &mut jobs),
+            }
         }
         self.draw_footer(&target, size);
         self.draw_icon_jobs(jobs);
@@ -1040,13 +1280,13 @@ impl Launcher {
         }
     }
 
-    /// Uśpij / Restart / Zamknij / Wyloguj, the menu behind the power button.
+    /// Sleep / Restart / Shut down / Sign out, the menu behind the power button.
     fn show_power_menu(&mut self) {
         let items = vec![
-            crate::menu::Item::new("Uśpij"),
+            crate::menu::Item::new("Sleep"),
             crate::menu::Item::new("Restart"),
-            crate::menu::Item::new("Zamknij"),
-            crate::menu::Item::new("Wyloguj się").with_separator_first(true),
+            crate::menu::Item::new("Shut down"),
+            crate::menu::Item::new("Sign out").with_separator_first(true),
         ];
         let callback = Box::new(|chosen: usize| unsafe {
             let command: Option<&str> = match chosen {
@@ -1089,6 +1329,113 @@ impl Launcher {
         unsafe { crate::menu::show(anchor, dpi, items, callback) };
     }
 
+    /// Home / All apps / Categories, drawn on the right of the search box.
+    fn draw_tabs(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        let labels = ["Home", "All apps", "Categories"];
+        let current = match self.view {
+            View::Home => 0,
+            View::AllApps => 1,
+            View::Categories | View::Category(_) => 2,
+        };
+        for (index, label) in labels.iter().enumerate() {
+            let rect = self.tab_rect(size, index);
+            let active = index == current;
+            let hovered = self.tab_hovered == Some(index);
+            let brush = if active {
+                self.active.as_ref()
+            } else if hovered {
+                self.hover.as_ref()
+            } else {
+                None
+            };
+            unsafe {
+                if let Some(brush) = brush {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, brush);
+                }
+                let units: Vec<u16> = label.encode_utf16().collect();
+                let brush = if active {
+                    self.text.as_ref()
+                } else {
+                    self.muted.as_ref()
+                };
+                if let Some(brush) = brush {
+                    target.DrawText(
+                        &units,
+                        &self.hint_format,
+                        &rect,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Category tiles: name and app count, click to list that category.
+    fn draw_categories(&self, target: &ID2D1HwndRenderTarget, size: D2D_SIZE_F) {
+        for (index, name) in CATEGORY_NAMES.iter().enumerate() {
+            let rect = self.category_rect(size, index);
+            if rect.bottom > size.height - FOOTER_HEIGHT {
+                break;
+            }
+            let hovered = self.category_hovered == Some(index);
+            let brush = if hovered {
+                self.hover.as_ref()
+            } else {
+                self.panel.as_ref()
+            };
+            unsafe {
+                if let Some(brush) = brush {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, brush);
+                }
+                let units: Vec<u16> = name.encode_utf16().collect();
+                if let Some(brush) = self.text.as_ref() {
+                    target.DrawText(
+                        &units,
+                        &self.item_format,
+                        &D2D_RECT_F {
+                            left: rect.left + 14.0,
+                            top: rect.top + 10.0,
+                            right: rect.right - 12.0,
+                            bottom: rect.top + 38.0,
+                        },
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                let count = format!("{} apps", self.category_count(index));
+                let count: Vec<u16> = count.encode_utf16().collect();
+                if let Some(brush) = self.muted.as_ref() {
+                    target.DrawText(
+                        &count,
+                        &self.hint_format,
+                        &D2D_RECT_F {
+                            left: rect.left + 14.0,
+                            top: rect.top + 34.0,
+                            right: rect.right - 12.0,
+                            bottom: rect.bottom - 6.0,
+                        },
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
     fn draw_sections(
         &mut self,
         target: &ID2D1HwndRenderTarget,
@@ -1116,6 +1463,24 @@ impl Launcher {
             }
 
             let slots = std::mem::take(&mut self.slots);
+            if let Some(top) = self.empty_hint {
+                let label: Vec<u16> = EMPTY_RECENT.encode_utf16().collect();
+                if let Some(muted) = &self.muted {
+                    target.DrawText(
+                        &label,
+                        &self.item_format,
+                        &D2D_RECT_F {
+                            left: PADDING + 6.0,
+                            top,
+                            right: size.width - PADDING,
+                            bottom: top + RECENT_ROW_HEIGHT,
+                        },
+                        muted,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
             for (index, slot) in slots.iter().enumerate() {
                 // The footer owns the bottom strip, never paint entries behind it.
                 if slot.rect.bottom > size.height - FOOTER_HEIGHT {
@@ -1299,6 +1664,26 @@ impl Launcher {
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                    // Alphabetical views get a letter marker so a long list still reads
+                    // as grouped by initial. Drawn last so the rows never cover it.
+                    if let Some(letter) = self.sticky_letter() {
+                        let units: Vec<u16> = letter.encode_utf16().collect();
+                        if let Some(brush) = self.accent.as_ref() {
+                            target.DrawText(
+                                &units,
+                                &self.section_format,
+                                &D2D_RECT_F {
+                                    left: size.width - PADDING - 28.0,
+                                    top: LIST_TOP + 6.0,
+                                    right: size.width - PADDING,
+                                    bottom: LIST_TOP + 28.0,
+                                },
+                                brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1417,7 +1802,7 @@ fn contains_rect(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
 
 /// Account name shown in the Start footer.
 fn user_name() -> String {
-    std::env::var("USERNAME").unwrap_or_else(|_| "Użytkownik".to_string())
+    std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string())
 }
 
 /// One or two letters for the avatar circle.
@@ -1451,11 +1836,11 @@ fn relative_time(last_used: u64) -> String {
     }
     let elapsed = now - last_used;
     match elapsed {
-        0..=90 => "teraz".to_string(),
-        91..=3_600 => format!("{} min temu", elapsed / 60),
-        3_601..=21_600 => format!("{} godz. temu", elapsed / 3_600),
-        21_601..=86_400 => "dziś".to_string(),
-        86_401..=172_800 => "wczoraj".to_string(),
+        0..=90 => "just now".to_string(),
+        91..=3_600 => format!("{} min ago", elapsed / 60),
+        3_601..=21_600 => format!("{} h ago", elapsed / 3_600),
+        21_601..=86_400 => "today".to_string(),
+        86_401..=172_800 => "yesterday".to_string(),
         _ => {
             let days_back = (elapsed / 86_400) as i64;
             let today = crate::calendar::today();
@@ -1803,6 +2188,18 @@ pub unsafe extern "system" fn wndproc(
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 let size = launcher.last_size;
+                let tab = (size.width > 0.0)
+                    .then(|| launcher.tab_at(size, x, y))
+                    .flatten();
+                let category = (size.width > 0.0 && launcher.view == View::Categories)
+                    .then(|| launcher.category_at(size, x, y))
+                    .flatten();
+                if tab != launcher.tab_hovered || category != launcher.category_hovered {
+                    launcher.tab_hovered = tab;
+                    launcher.category_hovered = category;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                let size = launcher.last_size;
                 let power_hover = size.width > 0.0
                     && contains_rect(launcher.power_rect(size), x, y)
                     && hovered.is_none();
@@ -1839,6 +2236,22 @@ pub unsafe extern "system" fn wndproc(
                 let size = launcher.last_size;
                 if size.width > 0.0 && contains_rect(launcher.power_rect(size), x, y) {
                     launcher.show_power_menu();
+                } else if size.width > 0.0
+                    && let Some(tab) = launcher.tab_at(size, x, y)
+                {
+                    let view = match tab {
+                        0 => View::Home,
+                        1 => View::AllApps,
+                        _ => View::Categories,
+                    };
+                    launcher.set_view(view);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if size.width > 0.0
+                    && launcher.view == View::Categories
+                    && let Some(category) = launcher.category_at(size, x, y)
+                {
+                    launcher.set_view(View::Category(category));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 } else if let Some(position) = launcher.item_at(x, y) {
                     launcher.selection = position;
                     launcher.launch_selected();

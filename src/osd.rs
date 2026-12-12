@@ -247,8 +247,8 @@ impl Osd {
             Kind::Brightness => GLYPH_BRIGHTNESS,
         };
         let label = match self.kind {
-            Kind::Volume { .. } => "Głośność",
-            Kind::Brightness => "Jasność",
+            Kind::Volume { .. } => "Volume",
+            Kind::Brightness => "Brightness",
         };
 
         let glyph_rect = D2D_RECT_F {

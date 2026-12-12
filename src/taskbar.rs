@@ -53,7 +53,7 @@ const BELL_WIDTH: f32 = crate::tokens::BELL_WIDTH;
 const TASKVIEW_SLOT: f32 = crate::tokens::TASK_VIEW_WIDTH;
 const SEARCH_SLOT: f32 = crate::tokens::SEARCH_WIDTH;
 
-// Windows minimised by "Pokaż pulpit", restored on the next click.
+// Windows minimised by "Show desktop", restored on the next click.
 thread_local! {
     static MINIMIZED: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
@@ -387,6 +387,8 @@ pub struct Taskbar {
     dragging: Option<usize>,
     /// Where the press that may become a drag started, in DIP.
     drag_origin: Option<(f32, f32)>,
+    /// Tray icon being dragged (index and where the press started).
+    tray_drag: Option<(usize, f32, f32)>,
     drag_target: Option<usize>,
     focused: Option<usize>,
     autohide: bool,
@@ -465,6 +467,7 @@ impl Taskbar {
             hover_started: None,
             dragging: None,
             drag_origin: None,
+            tray_drag: None,
             drag_target: None,
             focused: None,
             autohide: config.auto_hide,
@@ -870,6 +873,16 @@ impl Taskbar {
                 group.windows[index].icon =
                     crate::icons::for_window(group.windows[index].hwnd, &group.key);
                 changed |= group.windows[index].icon.is_some();
+            }
+        }
+
+        // Warm the jump list cache in the background so opening the context
+        // menu never waits for Recent-folder scanning.
+        for group in &next {
+            if let Some(exe) = crate::jumplist::exe_name(&group.key)
+                && crate::jumplist::needs_prefetch(&exe)
+            {
+                crate::jumplist::prefetch(&exe);
             }
         }
 
@@ -1718,10 +1731,10 @@ impl Taskbar {
                 let (year, month, day) = crate::calendar::today();
                 Some(crate::calendar::long_date(year, month, day))
             }
-            Some(Hit::TrayOverflow) => Some("Pokaż ukryte ikony".to_string()),
-            Some(Hit::QuickSettings) => Some("Sieć, głośność i bateria".to_string()),
-            Some(Hit::Notifications) => Some("Powiadomienia".to_string()),
-            Some(Hit::TaskView) => Some("Widok zadań".to_string()),
+            Some(Hit::TrayOverflow) => Some("Show hidden icons".to_string()),
+            Some(Hit::QuickSettings) => Some("Network, volume and battery".to_string()),
+            Some(Hit::Notifications) => Some("Notifications".to_string()),
+            Some(Hit::TaskView) => Some("Task view".to_string()),
             _ => None,
         };
         if text == self.tooltip_text {
@@ -1860,6 +1873,7 @@ impl Taskbar {
     }
 
     fn show_group_menu(&mut self, index: usize) {
+        let started = std::time::Instant::now();
         let Some(group) = self.groups.get(index) else {
             return;
         };
@@ -1885,16 +1899,16 @@ impl Taskbar {
         }
         if group.windows.len() > 12 {
             items.push(crate::menu::Item::disabled(format!(
-                "…i {} więcej",
+                "…and {} more",
                 group.windows.len() - 12
             )));
             actions.push(GroupAction::None);
         }
 
-        // Recent documents (jump list "Ostatnie").
+        // Recent documents (the jump list "Recent" section).
         let mut recent_count = 0;
         if let Some(exe) = crate::jumplist::exe_name(&group.key) {
-            for recent in crate::jumplist::recent_documents(&exe, 6) {
+            for recent in crate::jumplist::cached_recent(&exe, 6) {
                 let label = truncate(&recent.name, 44);
                 items.push(crate::menu::Item::new(label).with_separator_first(recent_count == 0));
                 actions.push(GroupAction::Open(recent.path));
@@ -1902,14 +1916,14 @@ impl Taskbar {
             }
         }
 
-        items.push(crate::menu::Item::new("Minimalizuj wszystko").with_separator());
+        items.push(crate::menu::Item::new("Minimize all").with_separator());
         actions.push(GroupAction::MinimizeAll);
-        items.push(crate::menu::Item::new("Przywróć wszystko"));
+        items.push(crate::menu::Item::new("Restore all"));
         actions.push(GroupAction::RestoreAll);
         let close_label = if group.windows.len() > 1 {
-            format!("Zamknij wszystkie ({})", group.windows.len())
+            format!("Close all windows ({})", group.windows.len())
         } else {
-            "Zamknij okno".to_string()
+            "Close window".to_string()
         };
         items.push(crate::menu::Item::new(close_label).with_separator());
         actions.push(GroupAction::CloseAll);
@@ -1924,11 +1938,11 @@ impl Taskbar {
         let pinnable = pin_key.to_lowercase().ends_with(".exe");
         let pinned = self.pins.borrow().is_taskbar_pinned(&pin_key);
         let pin_label = if !pinnable {
-            "Przypnij do paska zadań (tylko aplikacje klasyczne)"
+            "Pin to taskbar (desktop apps only)"
         } else if pinned {
-            "Odepnij od paska zadań"
+            "Unpin from taskbar"
         } else {
-            "Przypnij do paska zadań"
+            "Pin to taskbar"
         };
         let pin_item = match pin_icon {
             Some(icon) => crate::menu::Item::with_icon(pin_label, icon),
@@ -1943,6 +1957,7 @@ impl Taskbar {
         }
 
         let targets: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
+        let item_count = items.len();
         let shared = self.pins.clone();
         let callback = Box::new(move |chosen: usize| {
             if let Some(action) = actions.get(chosen) {
@@ -1965,6 +1980,11 @@ impl Taskbar {
         });
         unsafe {
             crate::menu::show(anchor, dpi, items, callback);
+            crate::trace::line(&format!(
+                "taskbar: group menu built in {} ms",
+                started.elapsed().as_millis()
+            ));
+            crate::trace::line(&format!("taskbar: {} menu items", item_count));
         }
     }
 
@@ -2010,16 +2030,16 @@ impl Taskbar {
         let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) as u32 };
         let entries: Vec<(&str, &str)> = vec![
             ("System", "ms-settings:about"),
-            ("Menedżer urządzeń", "devmgmt.msc"),
-            ("Połączenia sieciowe", "ncpa.cpl"),
-            ("Zarządzanie dyskami", "diskmgmt.msc"),
-            ("Zarządzanie komputerem", "compmgmt.msc"),
+            ("Device Manager", "devmgmt.msc"),
+            ("Network connections", "ncpa.cpl"),
+            ("Disk Management", "diskmgmt.msc"),
+            ("Computer Management", "compmgmt.msc"),
             ("Terminal", "wt.exe"),
-            ("Menedżer zadań", "taskmgr.exe"),
-            ("Ustawienia", "ms-settings:"),
-            ("Eksplorator plików", "explorer.exe"),
-            ("Pulpit", ""),
-            ("Zamknij lub wyloguj się", ""),
+            ("Task Manager", "taskmgr.exe"),
+            ("Settings", "ms-settings:"),
+            ("File Explorer", "explorer.exe"),
+            ("Desktop", ""),
+            ("Shut down or sign out", ""),
         ];
         let mut items = Vec::new();
         for (index, (label, _command)) in entries.iter().enumerate() {
@@ -2040,8 +2060,8 @@ impl Taskbar {
                 return;
             };
             match label.as_str() {
-                "Pulpit" => crate::taskbar::minimize_all_bars(),
-                "Zamknij lub wyloguj się" => crate::taskbar::show_power_menu(),
+                "Desktop" => crate::taskbar::minimize_all_bars(),
+                "Shut down or sign out" => crate::taskbar::show_power_menu(),
                 _ => {
                     let command = commands.get(chosen).cloned().unwrap_or_default();
                     if !command.is_empty() {
@@ -2077,10 +2097,10 @@ impl Taskbar {
         let dpi = unsafe { crate::gfx::dpi_at(cursor).max(96.0) as u32 };
         // Windows 11 shows exactly these two entries on an empty taskbar area.
         let items = vec![
-            crate::menu::Item::new("Menedżer zadań"),
-            crate::menu::Item::new("Ustawienia paska zadań"),
-            crate::menu::Item::new("Odśwież przyciski").with_separator(),
-            crate::menu::Item::new("Zakończ RustShell"),
+            crate::menu::Item::new("Task Manager"),
+            crate::menu::Item::new("Taskbar settings"),
+            crate::menu::Item::new("Refresh buttons").with_separator(),
+            crate::menu::Item::new("Exit RustShell"),
         ];
         let callback = Box::new(|chosen: usize| unsafe {
             match chosen {
@@ -2946,7 +2966,7 @@ unsafe fn launch(path: &str) {
     crate::trace::line(&format!("taskbar: launch {path} -> {}", result.0 as isize));
 }
 
-/// "Pokaż pulpit" from the Win+X menu: minimises every bar's monitor.
+/// "Show desktop" from the Win+X menu: minimises every bar's monitor.
 pub unsafe fn minimize_all_bars() {
     let handles: Vec<isize> =
         BARS.with(|bars| bars.borrow().iter().map(|(hwnd, _)| *hwnd).collect());
@@ -2960,10 +2980,10 @@ pub unsafe fn minimize_all_bars() {
 /// Power actions shared by the Start footer and the Win+X menu.
 pub unsafe fn show_power_menu() {
     let items = vec![
-        crate::menu::Item::new("Uśpij"),
+        crate::menu::Item::new("Sleep"),
         crate::menu::Item::new("Restart"),
-        crate::menu::Item::new("Zamknij"),
-        crate::menu::Item::new("Wyloguj się").with_separator_first(true),
+        crate::menu::Item::new("Shut down"),
+        crate::menu::Item::new("Sign out").with_separator_first(true),
     ];
     let callback = Box::new(|chosen: usize| unsafe {
         match chosen {
@@ -3028,6 +3048,11 @@ pub unsafe fn apply_progress_demo() {
         },
     );
     crate::trace::line(&format!("progress: demo on {:?}", target.0));
+}
+
+/// Repaints every bar from a background thread (used after a prefetch).
+pub fn repaint_bars_async() {
+    unsafe { refresh_bars() };
 }
 
 /// Re-enumerates windows on every bar.
@@ -3424,6 +3449,11 @@ pub unsafe extern "system" fn wndproc(
         WM_LBUTTONDOWN => {
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
+                if let Some(Hit::Tray(index)) = taskbar.hit_test(x, y) {
+                    // Dragging a tray icon onto the chevron hides it, the same
+                    // gesture Explorer accepts.
+                    taskbar.tray_drag = Some((index, x, y));
+                }
                 if let Some(Hit::Group(index)) = taskbar.hit_test(x, y) {
                     taskbar.dragging = Some(index);
                     taskbar.drag_target = Some(index);
@@ -3436,6 +3466,22 @@ pub unsafe extern "system" fn wndproc(
         WM_LBUTTONUP => {
             if let Some(taskbar) = state(hwnd) {
                 let (x, y) = taskbar.mouse_dips(lparam);
+                if let Some((index, start_x, start_y)) = taskbar.tray_drag.take() {
+                    let moved = (x - start_x).abs() > 6.0 || (y - start_y).abs() > 6.0;
+                    if moved {
+                        let over_chevron = taskbar.overflow_rect.right > taskbar.overflow_rect.left
+                            && contains(taskbar.overflow_rect, x, y);
+                        if over_chevron {
+                            crate::tray::set_user_hidden(index, true);
+                            crate::trace::line(&format!(
+                                "taskbar: tray icon {} moved to hidden",
+                                index + 1
+                            ));
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
+                }
                 let hit = taskbar.hit_test(x, y);
                 crate::trace::line(&format!("click {x},{y} -> {hit:?}"));
                 // Mouse input ends keyboard navigation, so drop the focus ring.

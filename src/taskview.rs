@@ -87,7 +87,7 @@ const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
 const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("pl-PL");
-const HINT: &str = "Esc zamyka";
+const HINT: &str = "Esc closes";
 
 static VIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -124,11 +124,7 @@ pub struct TaskView {
 }
 
 /// The three controls in the desktop strip, in display order.
-const STRIP_LABELS: [&str; 3] = [
-    "\u{2039}  Poprzedni",
-    "Nast\u{119}pny  \u{203A}",
-    "+  Nowy pulpit",
-];
+const STRIP_LABELS: [&str; 3] = ["\u{2039}  Previous", "Next  \u{203A}", "+  New desktop"];
 
 impl TaskView {
     unsafe fn new(hwnd: HWND) -> windows::core::Result<Self> {
@@ -420,7 +416,7 @@ impl TaskView {
         }
 
         if self.cards.is_empty() {
-            let text: Vec<u16> = "Brak okien do pokazania".encode_utf16().collect();
+            let text: Vec<u16> = "No windows to show".encode_utf16().collect();
             if let Some(brush) = &self.muted {
                 target.DrawText(
                     &text,
@@ -1006,10 +1002,10 @@ mod tests {
         let view = view_with(6, 1920.0, 1080.0);
         assert_eq!(view.cards.len(), 6);
         for card in &view.cards {
-            assert!(card.rect.left >= 0.0, "karta poza lewą krawędzią");
-            assert!(card.rect.top >= 0.0, "karta poza górną krawędzią");
-            assert!(card.rect.right <= 1920.0, "karta poza prawą krawędzią");
-            assert!(card.rect.bottom <= 1080.0, "karta poza dolną krawędzią");
+            assert!(card.rect.left >= 0.0, "card outside the left edge");
+            assert!(card.rect.top >= 0.0, "card outside the top edge");
+            assert!(card.rect.right <= 1920.0, "card outside the right edge");
+            assert!(card.rect.bottom <= 1080.0, "card outside the bottom edge");
             assert!(card.rect.right - card.rect.left > 120.0);
         }
     }
@@ -1023,7 +1019,7 @@ mod tests {
                     || right.rect.right <= left.rect.left
                     || left.rect.bottom <= right.rect.top
                     || right.rect.bottom <= left.rect.top;
-                assert!(separated, "karty nachodzą na siebie");
+                assert!(separated, "cards overlap");
             }
         }
     }

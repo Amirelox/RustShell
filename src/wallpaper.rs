@@ -94,7 +94,7 @@ pub fn describe(status: &Status) -> String {
             Some(candidate) => {
                 format!("tapeta nie istnieje: {path} (kandydat do naprawy: {candidate})")
             }
-            None => format!("tapeta nie istnieje: {path} (brak kopii w historii)"),
+            None => format!("the wallpaper is missing: {path} (no copy in history)"),
         },
         _ => "tapeta OK".to_string(),
     }

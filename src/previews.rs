@@ -628,7 +628,7 @@ mod tests {
         for index in 0..3 {
             previews.cards.push(Card {
                 hwnd: HWND::default(),
-                label: format!("Okno {index}").encode_utf16().collect(),
+                label: format!("Window {index}").encode_utf16().collect(),
                 rect: D2D_RECT_F::default(),
                 thumb: 0,
             });

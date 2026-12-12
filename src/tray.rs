@@ -49,6 +49,8 @@ pub struct TrayIcon {
     pub version: u32,
     pub flags: u32,
     pub hidden: bool,
+    /// `Some(true)` = the user hid it here, `Some(false)` = pinned inline.
+    pub user_hidden: Option<bool>,
 }
 
 thread_local! {
@@ -78,6 +80,28 @@ pub fn is_hidden(index: usize) -> bool {
     })
 }
 
+/// The user's own "always on the taskbar / always hidden" choice, which wins
+/// over the state the application requested. Set by dragging icons between the
+/// bar and the hidden-icons panel.
+pub fn set_user_hidden(index: usize, hidden: bool) {
+    ICONS.with(|icons| {
+        if let Some(icon) = icons.borrow_mut().get_mut(index) {
+            icon.user_hidden = Some(hidden);
+        }
+    });
+    unsafe { crate::taskbar::repaint_bars() };
+}
+
+/// Effective visibility: the user's choice when there is one.
+fn is_visible_at(index: usize, icon: &TrayIcon) -> bool {
+    match icon.user_hidden {
+        Some(hidden) => !hidden,
+        None => !icon.hidden,
+    }
+    .then_some(index)
+    .is_some()
+}
+
 /// Indices of icons the application marked as hidden, in registration order.
 #[allow(dead_code)]
 pub fn hidden_indices() -> Vec<usize> {
@@ -99,7 +123,7 @@ pub fn visible_indices(limit: usize) -> Vec<usize> {
             .borrow()
             .iter()
             .enumerate()
-            .filter(|(_, icon)| !icon.hidden)
+            .filter(|(index, icon)| is_visible_at(*index, icon))
             .map(|(index, _)| index)
             .take(limit)
             .collect()
@@ -107,7 +131,14 @@ pub fn visible_indices(limit: usize) -> Vec<usize> {
 }
 
 pub fn visible_count() -> usize {
-    ICONS.with(|icons| icons.borrow().iter().filter(|icon| !icon.hidden).count())
+    ICONS.with(|icons| {
+        icons
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(index, icon)| is_visible_at(*index, icon))
+            .count()
+    })
 }
 
 /// How many icons the bar draws inline before the rest move behind the chevron.
@@ -115,7 +146,14 @@ pub const INLINE_LIMIT: usize = 6;
 
 /// Number of icons the application asked to hide (`NIS_HIDDEN`).
 pub fn hidden_count() -> usize {
-    ICONS.with(|icons| icons.borrow().iter().filter(|icon| icon.hidden).count())
+    ICONS.with(|icons| {
+        icons
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(index, icon)| !is_visible_at(*index, icon))
+            .count()
+    })
 }
 
 /// Indices shown by the chevron flyout: hidden icons first, then the ones that
@@ -127,12 +165,12 @@ pub fn overflow_indices(inline_limit: usize) -> Vec<usize> {
         let hidden = icons
             .iter()
             .enumerate()
-            .filter(|(_, icon)| icon.hidden)
+            .filter(|(index, icon)| !is_visible_at(*index, icon))
             .map(|(index, _)| index);
         let spill = icons
             .iter()
             .enumerate()
-            .filter(|(_, icon)| !icon.hidden)
+            .filter(|(index, icon)| is_visible_at(*index, icon))
             .map(|(index, _)| index)
             .skip(inline_limit);
         hidden.chain(spill).collect()
@@ -431,6 +469,7 @@ unsafe fn upsert(notify: &Notification) {
             version: 0,
             flags: notify.flags,
             hidden: notify.flags & NIF_STATE != 0 && notify_requests_hidden(notify),
+            user_hidden: None,
         });
     });
 }
@@ -656,7 +695,7 @@ pub unsafe fn send_demo_balloon() {
     put_text(
         &mut buffer,
         32 + 256,
-        "To powiadomienie pochodzi z NIF_INFO, tak jak balony klasycznych aplikacji.",
+        "This notification comes from NIF_INFO, the way classic balloons do.",
     );
     put_text(&mut buffer, 32 + 768, "RustShell");
 
@@ -754,7 +793,7 @@ mod tests {
             Some(HINSTANCE(instance.0)),
             None,
         )
-        .expect("okno testowe")
+        .expect("test window")
     }
 
     #[test]
@@ -818,6 +857,7 @@ mod tests {
                     version: 0,
                     flags: 0,
                     hidden: index == 1,
+                    user_hidden: None,
                 });
             }
         });
@@ -905,7 +945,7 @@ mod tests {
             assert_eq!(
                 lparam >> 16,
                 WM_CONTEXTMENU & 0xFFFF,
-                "prawy klik musi wyslac WM_CONTEXTMENU w HIWORD"
+                "a right click must send WM_CONTEXTMENU in HIWORD"
             );
 
             activate(0, false);

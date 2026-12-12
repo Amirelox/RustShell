@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn reads_localized_description() {
-        let name = display_name(&notepad()).expect("brak nazwy dla notepad.exe");
+        let name = display_name(&notepad()).expect("no name for notepad.exe");
         assert!(!name.trim().is_empty());
         assert!(!name.to_lowercase().contains(".exe"));
         assert!(

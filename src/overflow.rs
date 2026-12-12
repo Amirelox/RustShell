@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_TOP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -60,6 +60,9 @@ struct Overflow {
     hover: Option<ID2D1SolidColorBrush>,
     icons: Vec<usize>,
     hovered: Option<usize>,
+    /// Icon being dragged out of the panel, and whether the pointer left it.
+    dragging: Option<usize>,
+    drag_outside: bool,
     anchor: RECT,
     edge: u32,
     dpi: u32,
@@ -78,6 +81,8 @@ impl Overflow {
             hover: None,
             icons: Vec::new(),
             hovered: None,
+            dragging: None,
+            drag_outside: false,
             anchor: RECT::default(),
             edge: ABE_BOTTOM,
             dpi: 96,
@@ -513,6 +518,11 @@ unsafe extern "system" fn wndproc(
         }
         WM_MOUSELEAVE => {
             if let Some(state) = state(hwnd) {
+                if state.dragging.is_some() {
+                    state.drag_outside = true;
+                }
+            }
+            if let Some(state) = state(hwnd) {
                 if state.hovered.take().is_some() {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -520,15 +530,47 @@ unsafe extern "system" fn wndproc(
             crate::tooltip::hide();
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN => {
             if let Some(state) = state(hwnd) {
                 let (x, y) = mouse_dips(hwnd, lparam);
+                state.dragging = state.hit_test(x, y);
+                state.drag_outside = false;
+                if state.dragging.is_some() {
+                    let _ = SetCapture(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let mut drag_release: Option<(usize, bool)> = None;
+            if let Some(state) = state(hwnd) {
+                let (x, y) = mouse_dips(hwnd, lparam);
+                if let Some(position) = state.dragging.take() {
+                    let _ = ReleaseCapture();
+                    let size = state
+                        .target
+                        .as_ref()
+                        .map(|t| t.GetSize())
+                        .unwrap_or_default();
+                    let inside = x >= 0.0 && y >= 0.0 && x < size.width && y < size.height;
+                    if let Some(icon) = state.icons.get(position).copied() {
+                        drag_release = Some((icon, inside));
+                    }
+                }
                 if let Some(position) = state.hit_test(x, y) {
                     if let Some(index) = state.icons.get(position).copied() {
                         crate::trace::line(&format!("overflow: click icon {}", index + 1));
                         hide(hwnd);
                         crate::tray::activate(index, false);
                     }
+                }
+            }
+            if let Some((icon, inside)) = drag_release {
+                // Dropping outside the panel means "put this on the taskbar".
+                if !inside {
+                    crate::tray::set_user_hidden(icon, false);
+                    crate::trace::line(&format!("overflow: icon {} pinned inline", icon + 1));
+                    hide(hwnd);
                 }
             }
             LRESULT(0)

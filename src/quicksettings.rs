@@ -114,19 +114,19 @@ static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 
 const TILES: [(&str, &str, &str); 9] = [
-    ("Wycisz", GLYPH_VOLUME, ""),
+    ("Mute", GLYPH_VOLUME, ""),
     ("Wi-Fi", GLYPH_WIFI, "ms-settings:network-wifi"),
     ("Bluetooth", GLYPH_BLUETOOTH, "ms-settings:bluetooth"),
     (
-        "Samolot",
+        "Airplane mode",
         GLYPH_AIRPLANE,
         "ms-settings:network-airplanemode",
     ),
-    ("Bateria", GLYPH_BATTERY, "ms-settings:batterysaver"),
-    ("Dostępność", GLYPH_ACCESS, "ms-settings:easeofaccess"),
-    ("Tryb nocny", GLYPH_NIGHT, "ms-settings:nightlight"),
-    ("Projekt", GLYPH_PROJECT, "ms-settings:display"),
-    ("Ustawienia", GLYPH_SETTINGS, "ms-settings:"),
+    ("Battery", GLYPH_BATTERY, "ms-settings:batterysaver"),
+    ("Accessibility", GLYPH_ACCESS, "ms-settings:easeofaccess"),
+    ("Night light", GLYPH_NIGHT, "ms-settings:nightlight"),
+    ("Project", GLYPH_PROJECT, "ms-settings:display"),
+    ("Settings", GLYPH_SETTINGS, "ms-settings:"),
 ];
 
 const PAGE_COUNT: usize = TILES.len().div_ceil(TILES_PER_PAGE);
@@ -514,8 +514,8 @@ impl QuickSettings {
         let top = size.height - FOOTER_HEIGHT;
         let battery = crate::audio::battery_percent();
         let label = match battery {
-            Some(percent) => format!("Bateria {percent}%"),
-            None => "Zasilanie sieciowe".to_string(),
+            Some(percent) => format!("Battery {percent}%"),
+            None => "Plugged in".to_string(),
         };
         let units: Vec<u16> = label.encode_utf16().collect();
         if let Some(brush) = self.muted.as_ref() {
@@ -645,7 +645,7 @@ impl QuickSettings {
         let label: Vec<u16> = if enabled {
             format!("{}%", value.min(100)).encode_utf16().collect()
         } else {
-            "brak".encode_utf16().collect()
+            "n/a".encode_utf16().collect()
         };
         if let Some(brush) = &self.text {
             target.DrawText(
