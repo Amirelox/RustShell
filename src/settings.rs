@@ -52,6 +52,9 @@ pub struct Settings {
     pub clock_seconds: bool,
     /// `TaskbarSd` - the show desktop strip.
     pub show_desktop: bool,
+    /// "Show system tray on all displays". Windows keeps the tray, the chevron
+    /// and the network/volume cluster on the primary bar only unless this is on.
+    pub tray_all_displays: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +71,7 @@ impl Default for Settings {
             hide_clock: false,
             clock_seconds: false,
             show_desktop: true,
+            tray_all_displays: false,
         }
     }
 }
@@ -92,6 +96,7 @@ thread_local! {
         hide_clock: false,
         clock_seconds: false,
         show_desktop: true,
+        tray_all_displays: false,
     }) };
 }
 
@@ -169,6 +174,7 @@ fn apply_json_overrides(settings: &mut Settings, path: &std::path::Path) {
             ("hideClock", Value::Bool(value)) => settings.hide_clock = value,
             ("clockSeconds", Value::Bool(value)) => settings.clock_seconds = value,
             ("showDesktop", Value::Bool(value)) => settings.show_desktop = value,
+            ("trayAllDisplays", Value::Bool(value)) => settings.tray_all_displays = value,
             _ => {}
         }
     }

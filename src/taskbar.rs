@@ -20,7 +20,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    TerminateProcess,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -30,7 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
-    APPBARDATA, SHAppBarMessage, ShellExecuteW,
+    APPBARDATA, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
+    SHAppBarMessage, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
@@ -52,6 +54,10 @@ const TRAY_OVERFLOW_SLOT: f32 = crate::tokens::TRAY_OVERFLOW_WIDTH;
 const BELL_WIDTH: f32 = crate::tokens::BELL_WIDTH;
 const TASKVIEW_SLOT: f32 = crate::tokens::TASK_VIEW_WIDTH;
 const SEARCH_SLOT: f32 = crate::tokens::SEARCH_WIDTH;
+/// Input language chip (`EN`, `PL`). Measured on the Windows 11 bar: 40-44 DIP.
+const LANGUAGE_WIDTH: f32 = 44.0;
+/// How long an "End task" request waits for `WM_CLOSE` before killing the process.
+const END_TASK_GRACE_MS: u64 = 900;
 
 // Windows minimised by "Show desktop", restored on the next click.
 thread_local! {
@@ -118,6 +124,7 @@ thread_local! {
         buttons_scope: 0,
         hide_fullscreen: true,
         height_from_flag: false,
+        tray_all_displays: false,
     }) };
     static POSITIONING: Cell<bool> = const { Cell::new(false) };
 }
@@ -136,6 +143,8 @@ pub struct Config {
     pub hide_fullscreen: bool,
     /// True when `--height=` was passed, so `TaskbarSi` must not win.
     pub height_from_flag: bool,
+    /// Keep the tray, the chevron and the network cluster on every bar.
+    pub tray_all_displays: bool,
 }
 
 impl Default for Config {
@@ -149,6 +158,7 @@ impl Default for Config {
             buttons_scope: 0,
             hide_fullscreen: true,
             height_from_flag: false,
+            tray_all_displays: false,
         }
     }
 }
@@ -165,6 +175,7 @@ impl Config {
                 "--buttons=primary" => config.buttons_scope = 1,
                 "--buttons=all" => config.buttons_scope = 0,
                 "--no-fullscreen-hide" => config.hide_fullscreen = false,
+                "--tray-all-displays" => config.tray_all_displays = true,
                 // Explorer keeps its appbar reservation while its bar is only
                 // hidden, so the strip below the work area is already free:
                 // never register a second appbar on top of it.
@@ -265,6 +276,7 @@ enum Hit {
     Notifications,
     QuickSettings,
     TaskView,
+    Language,
 }
 
 struct GroupWindow {
@@ -373,6 +385,9 @@ pub struct Taskbar {
     notify_rect: D2D_RECT_F,
     quicksettings_rect: D2D_RECT_F,
     taskview_rect: D2D_RECT_F,
+    /// Input language chip, empty when only one layout is installed.
+    language_rect: D2D_RECT_F,
+    language_label: String,
     visible_tray: usize,
     tray_slots: Vec<usize>,
     foreground: HWND,
@@ -455,6 +470,8 @@ impl Taskbar {
             notify_rect: D2D_RECT_F::default(),
             quicksettings_rect: D2D_RECT_F::default(),
             taskview_rect: D2D_RECT_F::default(),
+            language_rect: D2D_RECT_F::default(),
+            language_label: String::new(),
             visible_tray: 0,
             tray_slots: Vec::new(),
             foreground: HWND::default(),
@@ -490,6 +507,9 @@ impl Taskbar {
         });
         self.position();
         self.refresh_windows();
+        // Dropping a file on a button is how Explorer launches an app with
+        // that file, so the bar registers as a drop target from the start.
+        DragAcceptFiles(self.hwnd, true);
         self.timer = SetTimer(Some(self.hwnd), TIMER_ID, 1000, None);
         if self.autohide {
             let _ = SetTimer(Some(self.hwnd), AUTOHIDE_TIMER, 120, None);
@@ -922,6 +942,14 @@ impl Taskbar {
         crate::tray::hidden_count() > 0 || crate::tray::visible_count() > MAX_TRAY_VISIBLE
     }
 
+    /// Windows keeps the tray, the chevron and the network/volume cluster on
+    /// the primary bar only; `tray_all_displays` opts out of that.
+    fn system_tray_shown(&self) -> bool {
+        self.is_primary
+            || self.config.tray_all_displays
+            || crate::settings::current().tray_all_displays
+    }
+
     /// Inline tray slots: all visible icons when the chevron is disabled.
     fn inline_limit(&self) -> usize {
         if crate::settings::current().auto_tray {
@@ -957,29 +985,47 @@ impl Taskbar {
             right: clock_right,
             bottom,
         };
-        // Windows shows the bell only while there are unread notifications.
-        let bell_width = if crate::notify::unread() > 0 {
+        // Windows shows the bell only while there are unread notifications,
+        // and only where the notification area lives at all.
+        let system_tray = self.system_tray_shown();
+        let bell_width = if system_tray && crate::notify::unread() > 0 {
             BELL_WIDTH
         } else {
             0.0
         };
-        self.notify_rect = D2D_RECT_F {
-            left: clock_left - bell_width,
-            top,
-            right: clock_left,
-            bottom,
+        self.notify_rect = if system_tray {
+            D2D_RECT_F {
+                left: clock_left - bell_width,
+                top,
+                right: clock_left,
+                bottom,
+            }
+        } else {
+            empty_rect()
         };
-        let system_right = self.notify_rect.left;
-        self.quicksettings_rect = D2D_RECT_F {
-            left: (system_right - SYSTEM_TRAY_WIDTH).max(self.start_rect.right),
-            top,
-            right: system_right,
-            bottom,
+        let system_right = if system_tray {
+            self.notify_rect.left
+        } else {
+            clock_left
+        };
+        self.quicksettings_rect = if system_tray {
+            D2D_RECT_F {
+                left: (system_right - SYSTEM_TRAY_WIDTH).max(self.start_rect.right),
+                top,
+                right: system_right,
+                bottom,
+            }
+        } else {
+            empty_rect()
         };
 
-        self.tray_slots = crate::tray::visible_indices(self.inline_limit());
+        self.tray_slots = if system_tray {
+            crate::tray::visible_indices(self.inline_limit())
+        } else {
+            Vec::new()
+        };
         self.visible_tray = self.tray_slots.len();
-        let overflow = self.has_tray_overflow();
+        let overflow = system_tray && self.has_tray_overflow();
         let mut tray_width = self.visible_tray as f32 * TRAY_SLOT;
         if overflow {
             tray_width += TRAY_OVERFLOW_SLOT;
@@ -1014,6 +1060,25 @@ impl Taskbar {
                 .min(self.quicksettings_rect.left),
             bottom,
         };
+        // The input language chip sits immediately left of the tray icons, the
+        // same place Explorer puts it.
+        self.language_label = crate::input::label();
+        let chip_left = self.tray_rect.left - LANGUAGE_WIDTH;
+        let show_language = system_tray
+            && crate::input::count() > 1
+            && !self.language_label.is_empty()
+            && chip_left - self.start_rect.right > LANGUAGE_WIDTH;
+        self.language_rect = if show_language {
+            D2D_RECT_F {
+                left: chip_left,
+                top,
+                right: chip_left + LANGUAGE_WIDTH,
+                bottom,
+            }
+        } else {
+            empty_rect()
+        };
+
         let available_left = BUTTON_GAP;
         let available_right =
             (self.quicksettings_rect.left - BUTTON_GAP).max(self.start_rect.right);
@@ -1181,6 +1246,7 @@ impl Taskbar {
             }
         }
         self.draw_system_tray(&target);
+        self.draw_language(&target);
         if crate::settings::current().show_task_view {
             self.draw_glyph_button(
                 &target,
@@ -1664,6 +1730,46 @@ impl Taskbar {
         }
     }
 
+    /// Input language chip (`EN`, `PL`): a click switches to the next layout.
+    fn draw_language(&self, target: &ID2D1HwndRenderTarget) {
+        if self.language_rect.right <= self.language_rect.left || self.language_label.is_empty() {
+            return;
+        }
+        let hovered = self.hovered == Some(Hit::Language);
+        unsafe {
+            if hovered && let Some(hover) = &self.hover {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: self.language_rect.left + 2.0,
+                        top: self.language_rect.top + 4.0,
+                        right: self.language_rect.right - 2.0,
+                        bottom: self.language_rect.bottom - 4.0,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                target.FillRoundedRectangle(&rounded, hover);
+            }
+            let brush = if hovered {
+                self.text.as_ref()
+            } else {
+                self.muted.as_ref()
+            };
+            let Some(brush) = brush else {
+                return;
+            };
+            let units: Vec<u16> = self.language_label.encode_utf16().collect();
+            target.DrawText(
+                &units,
+                &self.badge_format,
+                &self.language_rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     fn draw_tray_highlight(&self, target: &ID2D1HwndRenderTarget) {
         if self.overflow_rect.right > self.overflow_rect.left {
             if let Some(muted) = &self.muted {
@@ -1735,6 +1841,7 @@ impl Taskbar {
             Some(Hit::QuickSettings) => Some("Network, volume and battery".to_string()),
             Some(Hit::Notifications) => Some("Notifications".to_string()),
             Some(Hit::TaskView) => Some("Task view".to_string()),
+            Some(Hit::Language) => Some(format!("Input language: {}", self.language_label)),
             _ => None,
         };
         if text == self.tooltip_text {
@@ -1799,6 +1906,10 @@ impl Taskbar {
         {
             return Some(Hit::TaskView);
         }
+        if self.language_rect.right > self.language_rect.left && contains(self.language_rect, x, y)
+        {
+            return Some(Hit::Language);
+        }
         if self.tray_rect.right > self.tray_rect.left && contains(self.tray_rect, x, y) {
             let slot = ((x - self.tray_icon_left()) / TRAY_SLOT) as usize;
             if let Some(index) = self.tray_slots.get(slot) {
@@ -1828,6 +1939,70 @@ impl Taskbar {
         }
     }
 
+    /// `WM_DROPFILES`: launching the app behind the button with the dropped
+    /// files, which is what dropping a document on a taskbar button does.
+    fn handle_drop(&mut self, hdrop: HDROP) {
+        let mut point = POINT::default();
+        let inside = unsafe { DragQueryPoint(hdrop, &mut point) }.as_bool();
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        let mut files = Vec::new();
+        for index in 0..count {
+            let length = unsafe { DragQueryFileW(hdrop, index, None) };
+            if length == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u16; length as usize + 1];
+            let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+            if written > 0 {
+                files.push(String::from_utf16_lossy(&buffer[..written as usize]));
+            }
+        }
+        unsafe { DragFinish(hdrop) };
+        if !inside || files.is_empty() {
+            return;
+        }
+        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 } / 96.0;
+        let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
+        let Some(Hit::Group(index)) = self.hit_test(x, y) else {
+            return;
+        };
+        let Some(group) = self.groups.get(index) else {
+            return;
+        };
+        let Some(exe) = group.launch.clone().or_else(|| {
+            group
+                .key
+                .to_lowercase()
+                .ends_with(".exe")
+                .then(|| group.key.clone())
+        }) else {
+            crate::trace::line("taskbar: drop on a group without an executable");
+            return;
+        };
+        let parameters = files
+            .iter()
+            .map(|file| format!("\"{file}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let exe_wide: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
+        let params_wide: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(exe_wide.as_ptr()),
+                PCWSTR(params_wide.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        crate::trace::line(&format!(
+            "taskbar: dropped {} file(s) on {exe} -> {}",
+            files.len(),
+            result.0 as isize
+        ));
+    }
+
     fn show_tray_menu(&mut self) {
         let count = crate::tray::count();
         if count == 0 {
@@ -1841,9 +2016,9 @@ impl Taskbar {
             let hidden = crate::tray::is_hidden(index);
             let label = crate::tray::tip_at(index)
                 .filter(|tip| !tip.is_empty())
-                .unwrap_or_else(|| format!("Ikona {}", index + 1));
+                .unwrap_or_else(|| format!("Icon {}", index + 1));
             let label = if hidden {
-                format!("(ukryta) {label}")
+                format!("(hidden) {label}")
             } else {
                 label
             };
@@ -1955,6 +2130,8 @@ impl Taskbar {
             items.push(crate::menu::Item::disabled(pin_label));
             actions.push(GroupAction::None);
         }
+        items.push(crate::menu::Item::new("End task").with_separator());
+        actions.push(GroupAction::EndTask);
 
         let targets: Vec<HWND> = group.windows.iter().map(|window| window.hwnd).collect();
         let item_count = items.len();
@@ -1990,6 +2167,7 @@ impl Taskbar {
 
     /// Minimises everything on this monitor, or restores what we minimised.
     fn toggle_show_desktop(&mut self) {
+        unsafe { crate::peek::hide() };
         unsafe {
             let mut previously =
                 MINIMIZED.with(|list| list.borrow_mut().drain(..).collect::<Vec<_>>());
@@ -2186,14 +2364,18 @@ impl Taskbar {
                     .get(index)
                     .map(|group| group.windows.len())
                     .unwrap_or(0)
-                    > 1 =>
+                    > 0 =>
             {
+                crate::trace::line(&format!("taskbar: preview armed for group {index}"));
                 self.hover_started = Some((index, now));
                 unsafe {
                     let _ = SetTimer(Some(self.hwnd), PREVIEW_TIMER, PREVIEW_DELAY_MS, None);
                 }
             }
             _ => {
+                if self.hover_started.is_some() {
+                    crate::trace::line("taskbar: preview canceled");
+                }
                 self.hover_started = None;
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
@@ -2220,7 +2402,7 @@ impl Taskbar {
         let Some(group) = self.groups.get(index) else {
             return;
         };
-        if group.windows.len() < 2 {
+        if group.windows.is_empty() {
             return;
         }
 
@@ -2517,6 +2699,57 @@ impl Drop for PositionGuard {
     fn drop(&mut self) {
         POSITIONING.with(|flag| flag.set(false));
     }
+}
+
+/// A zero-sized rectangle: how "this part of the bar is not there" is spelled.
+fn empty_rect() -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    }
+}
+
+/// `--preview-demo`: opens the window previews for the first group with a
+/// window, so the flyout and its close button can be driven from a script.
+pub fn preview_demo() {
+    for hwnd in bar_handles() {
+        let Some(taskbar) = (unsafe { state(hwnd) }) else {
+            continue;
+        };
+        if !taskbar.is_primary {
+            continue;
+        }
+        let Some((index, group)) = taskbar
+            .groups
+            .iter()
+            .enumerate()
+            .find(|(_, group)| !group.windows.is_empty())
+        else {
+            continue;
+        };
+        let members: Vec<(HWND, String)> = group
+            .windows
+            .iter()
+            .map(|window| (window.hwnd, window.title.clone()))
+            .collect();
+        let anchor = taskbar.screen_rect(group.rect);
+        let dpi = unsafe { GetDpiForWindow(hwnd).max(96) as u32 };
+        crate::trace::line(&format!("taskbar: preview demo for group {index}"));
+        unsafe { crate::previews::show(anchor, dpi, taskbar.config.edge, &members) };
+        return;
+    }
+    crate::trace::line("taskbar: preview demo found no window");
+}
+
+/// `--peek-demo`: shows Aero Peek for a few seconds so it can be screenshotted.
+pub fn peek_demo() {
+    unsafe { crate::peek::show(primary_monitor()) };
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        unsafe { crate::peek::hide() };
+    });
 }
 
 fn contains(rect: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -2913,6 +3146,7 @@ enum GroupAction {
     MinimizeAll,
     RestoreAll,
     CloseAll,
+    EndTask,
     TogglePin,
 }
 
@@ -2940,6 +3174,71 @@ unsafe fn run_group_action(action: GroupAction, targets: &[HWND]) {
                 let _ = PostMessageW(Some(*target), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
+        GroupAction::EndTask => end_task(targets),
+    }
+}
+
+/// "End task": ask every window to close, then kill whatever is still there.
+///
+/// This is the task manager behaviour Windows 11 puts in the taskbar menu: a
+/// hung application cannot ignore it, but a well behaved one still gets the
+/// chance to save its work first.
+unsafe fn end_task(targets: &[HWND]) {
+    for target in targets {
+        let _ = PostMessageW(Some(*target), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let handles: Vec<isize> = targets.iter().map(|hwnd| hwnd.0 as isize).collect();
+    std::thread::spawn(move || unsafe {
+        std::thread::sleep(std::time::Duration::from_millis(END_TASK_GRACE_MS));
+        let own = std::process::id();
+        let mut killed = 0;
+        for raw in handles {
+            let hwnd = HWND(raw as *mut _);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                continue;
+            }
+            let mut process_id = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+            if process_id == 0 || process_id == own {
+                continue;
+            }
+            // The UWP host owns every packaged window, so killing it would take
+            // the whole AppFrame down with this one app.
+            if process_image(process_id).ends_with("applicationframehost.exe") {
+                crate::trace::line("taskbar: end task skipped the UWP host");
+                continue;
+            }
+            let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, process_id) else {
+                continue;
+            };
+            if TerminateProcess(process, 1).is_ok() {
+                killed += 1;
+            }
+            let _ = CloseHandle(process);
+        }
+        crate::trace::line(&format!("taskbar: end task killed {killed} process(es)"));
+    });
+}
+
+/// Lowercase image path of a process; empty when it cannot be read.
+fn process_image(process_id: u32) -> String {
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) else {
+            return String::new();
+        };
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(process);
+        if result.is_ok() {
+            return String::from_utf16_lossy(&buffer[..size as usize]).to_lowercase();
+        }
+        String::new()
     }
 }
 
@@ -3334,7 +3633,10 @@ pub unsafe extern "system" fn wndproc(
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
                 if let Some(taskbar) = state(hwnd) {
-                    if taskbar.refresh_clock() {
+                    let clock = taskbar.refresh_clock();
+                    let language = crate::input::refresh();
+                    crate::peek::watchdog();
+                    if clock || language {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     taskbar.update_fullscreen();
@@ -3400,12 +3702,20 @@ pub unsafe extern "system" fn wndproc(
                 }
                 let hit = taskbar.hit_test(x, y);
                 if hit != taskbar.hovered {
+                    crate::trace::line(&format!("taskbar: hover {x},{y} -> {hit:?}"));
                     taskbar.hovered = hit;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     taskbar.update_tooltip(hit);
                     match hit {
                         Some(Hit::Group(index)) => taskbar.schedule_preview(Some(index)),
                         _ => taskbar.schedule_preview(None),
+                    }
+                    // Aero Peek: hovering the show-desktop strip reveals the
+                    // desktop through every window without minimising anything.
+                    if hit == Some(Hit::ShowDesktop) {
+                        crate::peek::show(taskbar.monitor);
+                    } else {
+                        crate::peek::hide();
                     }
                 }
                 if !taskbar.tracking_mouse {
@@ -3430,6 +3740,7 @@ pub unsafe extern "system" fn wndproc(
                 }
                 taskbar.tooltip_text = None;
                 crate::tooltip::hide();
+                crate::peek::hide();
                 // The preview flyout may sit under the pointer; do not close it.
                 if !crate::previews::contains_pointer() {
                     taskbar.schedule_preview(None);
@@ -3551,6 +3862,7 @@ pub unsafe extern "system" fn wndproc(
                         }
                     }
                     Some(Hit::TaskView) => crate::taskview::show(),
+                    Some(Hit::Language) => crate::input::cycle(),
                     Some(Hit::Clock) => {
                         let mut bar = RECT::default();
                         if GetWindowRect(hwnd, &mut bar).is_ok() {
@@ -3679,8 +3991,15 @@ pub unsafe extern "system" fn wndproc(
                     Some(Hit::Start) => taskbar.show_admin_menu(),
                     Some(Hit::Clock) => taskbar.show_shell_menu(),
                     None => taskbar.show_shell_menu(),
-                    Some(Hit::ShowDesktop) | Some(Hit::Search) => {}
+                    Some(Hit::ShowDesktop) | Some(Hit::Search) | Some(Hit::Language) => {}
                 }
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            match state(hwnd) {
+                Some(taskbar) => taskbar.handle_drop(HDROP(wparam.0 as *mut _)),
+                None => DragFinish(HDROP(wparam.0 as *mut _)),
             }
             LRESULT(0)
         }

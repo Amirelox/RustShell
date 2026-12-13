@@ -6,6 +6,8 @@ A custom Windows shell written in Rust — an attempt to replace `explorer.exe` 
 
 Early development. Taskbar, launcher, window grouping, multi-monitor support, system tray, context menus and the clock/calendar flyout are in place.
 
+The full catalogue of existing modules and everything still on the table — search, file manager, window manager, clipboard, media, tooling, effort and memory budget — lives in [docs/modules.md](docs/modules.md).
+
 ## Goals
 
 - Programmatic UI (Direct2D / DirectWrite) instead of WebView/HTML.
@@ -23,15 +25,27 @@ Early development. Taskbar, launcher, window grouping, multi-monitor support, sy
 - Icons come from `WM_GETICON`, then the window class, then the executable icon (all cached per key), and are drawn through a GDI-compatible Direct2D target.
 - Stable button order, hover highlight, DPI and display-change handling; the bar height follows the **monitor's** DPI, not the window's (which is still on the primary monitor during creation).
 - Event-driven updates through `SetWinEventHook` (foreground, create, destroy, show, hide, title change, move-end) with a coalesced refresh; the 1 Hz timer only repaints when the clock minute changes.
+- Right-clicking a button ends with **End task**: every window of the group gets `WM_CLOSE`, and anything still alive 900 ms later is terminated (the UWP host is skipped, killing it would take every packaged window down).
+- **Aero Peek**: hovering the show-desktop strip overlays the monitor with a live DWM thumbnail of the desktop window, so the desktop shows through every window without minimising anything. The overlay is click-through and hides itself after 45 s if a mouse message is ever lost.
+- **Input language chip** (`PL`, `EN`): shown next to the tray once more than one layout is installed, and it reads the layout of the *foreground* window's thread, which is the one the user actually types with. Clicking it cycles `WM_INPUTLANGCHANGEREQUEST`.
+- The tray, the chevron and the network/volume/battery cluster live on the **primary** bar only, like Windows; `--tray-all-displays` or `"trayAllDisplays": true` in `taskbar.json` opts out. The clock stays on every bar.
+- The bars accept **dropped files** (`WS_EX_ACCEPTFILES`): dropping a document on a button launches that app with the file as its argument, the same gesture Explorer supports.
 
 ### Context menus
 
 - Custom Direct2D popup (`src/menu.rs`) with DirectWrite-measured widths, hover, separators, `Esc` and click-outside dismissal (mouse capture).
-- Right-click a task button: every window of the group (active one bulleted), that app's recent documents, *Minimize all* / *Restore all*, *Close window* / *Close all windows*, *Pin to taskbar* / *Unpin from taskbar*.
+- Right-click a task button: every window of the group (active one bulleted), that app's recent documents, *Minimize all* / *Restore all*, *Close window* / *Close all windows*, *Pin to taskbar* / *Unpin from taskbar*, *End task*.
+- The menu takes the focus while it is open, so `Esc` and the arrow keys work, clicking another window closes it, and the window that had the focus gets it back when the menu closes.
 - The recent-documents list comes from `SHGetFolderPath(Recent)` + `AssocQueryString`, which costs tens of milliseconds on a busy profile. It is therefore resolved in a background thread (`src/jumplist.rs`), cached per executable with a TTL, and warmed for every button when the window list refreshes, so opening the menu only reads the cache: **3 ms** to build, **6 ms** to on-screen on the development machine.
 - The prefetch is guarded by `jumplist::needs_prefetch`, so a repaint caused by a finished prefetch cannot queue the next one (idle CPU stays at 0 ms/s).
 - Right-click the bar background: *Task Manager*, *Taskbar settings*, *Refresh buttons*, *Exit RustShell*.
 - The whole UI is English; application names still come from the Start Menu shortcuts and therefore keep the system language.
+
+### Window previews
+
+- Hovering a task button (300 ms) shows a live DWM thumbnail per window, sized to the number of cards instead of a fixed six-card panel.
+- Each card has a **close button** at the right end of its title strip (the thumbnail itself is composited by DWM above our surface, so a button drawn over the image would be hidden). A **middle click** on a card closes that window too.
+- Moving from the button onto the flyout keeps it open: the taskbar's "pointer left" test allows a margin for the gap between the bar and the flyout.
 
 ### Clock & calendar
 
@@ -75,6 +89,7 @@ cargo run --release
 | `--theme=dark\|light\|auto` | force a palette, otherwise follow the registry              |
 | `--buttons=all\|primary\|current` | which windows appear on each bar (default all)        |
 | `--no-fullscreen-hide`  | keep the bar visible over fullscreen apps                     |
+| `--tray-all-displays`   | show the tray cluster on every bar, not only the primary      |
 | `--fix-wallpaper`       | repair a black desktop after a display change                  |
 | `--tray-demo[=N]`       | register N test tray icons via `Shell_NotifyIcon`              |
 | `--tray-demo-hidden=N`  | the same, flagged `NIS_HIDDEN` so they land in the flyout      |
@@ -82,6 +97,8 @@ cargo run --release
 | `--qs-demo`             | open Quick Settings on start, for screenshots                  |
 | `--panel-demo`          | open the notification centre on start                          |
 | `--progress-demo`       | animate a taskbar progress bar and a badge                     |
+| `--peek-demo`           | show Aero Peek for a few seconds                               |
+| `--preview-demo`        | open the window previews for the first group with a window     |
 
 Set `RUSTSHELL_TRACE=1` to append shell events (AppBar positioning, tray registrations, click routing, menu build time) to `%TEMP%\rustshell.log`. The `--tray-demo` icon appends every forwarded click to `%TEMP%\rustshell-tray-demo.log`, which makes the whole tray round trip observable from the outside.
 

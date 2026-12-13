@@ -77,6 +77,11 @@ pub const CATEGORY_NAMES: [&str; 8] = [
 /// matches wins, so the most specific words sit at the top. Entries are matched
 /// against the lowercased "name + shortcut path" of an app; both English and the
 /// Polish names Windows gives its own inbox apps are listed.
+/// Keywords used by `category_of`, in match order: the first category that
+/// matches wins, so the most specific words sit at the top. Entries are matched
+/// against the lowercased "name + shortcut path" of an app; both English and the
+/// Polish names Windows gives its own inbox apps are listed.
+#[rustfmt::skip]
 const CATEGORY_WORDS: [&[&str]; 8] = [
     // 0 - Productivity
     &[
@@ -124,11 +129,10 @@ const CATEGORY_WORDS: [&[&str]; 8] = [
         "calculator", "kalkulator", "explorer", "eksplorator", "snipping", "zrzut ekranu",
         "store", "sklep", "manager", "tool", "narzedzia", "narzędzia", "7-zip", "winrar",
         "everything", "powertoys", "sysinternals", "process hacker", "ccleaner", "malwarebytes",
-        "nvidia", "\\\\amd\\\\", "advanced micro devices", "\\\\intel", "driver", "backup",
-        "antivirus", "defender", "firewall",
-        "disk", "partition", "registry", "character map", "magnifier", "narrator",
-        "defragment", "uninstall", "update", "aktualizac", "java", "font", "monitor",
-        "screenshot",
+        "nvidia", "\\amd\\", "advanced micro devices", "\\intel", "driver", "backup",
+        "antivirus", "defender", "firewall", "disk", "partition", "registry", "character map",
+        "magnifier", "narrator", "defragment", "uninstall", "update", "aktualizac", "java",
+        "font", "monitor", "screenshot",
     ],
     // 6 - Docs & help
     &[

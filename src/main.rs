@@ -6,6 +6,7 @@ mod calendar;
 mod desktops;
 mod gfx;
 mod icons;
+mod input;
 mod jumplist;
 mod keyboard;
 mod launcher;
@@ -14,6 +15,7 @@ mod names;
 mod notify;
 mod osd;
 mod overflow;
+mod peek;
 mod pins;
 mod previews;
 mod progress;
@@ -162,8 +164,9 @@ fn main() -> windows::core::Result<()> {
         let _ = osd::install_hotkeys();
         let _ = keyboard::install();
         if wallpaper_broken {
-            notify::push("Tapeta nie istnieje", &wallpaper::describe(&wallpaper));
+            notify::push("Wallpaper is missing", &wallpaper::describe(&wallpaper));
         }
+        input::refresh();
 
         if let Ok(tray_host) = tray::ensure_host() {
             // Keep the tray window out of the way of the shell host.
@@ -207,6 +210,15 @@ fn main() -> windows::core::Result<()> {
             .any(|argument| argument == "--progress-demo")
         {
             taskbar::apply_progress_demo();
+        }
+        if arguments.iter().any(|argument| argument == "--peek-demo") {
+            taskbar::peek_demo();
+        }
+        if arguments
+            .iter()
+            .any(|argument| argument == "--preview-demo")
+        {
+            taskbar::preview_demo();
         }
         if taskbar::Config::from_args().replace_native {
             taskbar::hide_native_taskbars();

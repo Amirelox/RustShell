@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
@@ -71,6 +71,8 @@ const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
 const LOCALE: PCWSTR = w!("pl-PL");
 
 static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Window that had the focus when the menu opened, restored when it closes.
+static PREVIOUS_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// One menu entry. `separator` draws a divider line above the row.
@@ -465,6 +467,12 @@ impl Menu {
 unsafe fn hide(hwnd: HWND) {
     let _ = ReleaseCapture();
     let _ = ShowWindow(hwnd, SW_HIDE);
+    // Only take the focus back when nothing else claimed it (picking a window
+    // row activates another app, and that must win).
+    let previous = PREVIOUS_FOREGROUND.swap(0, Ordering::Relaxed);
+    if previous != 0 && GetForegroundWindow() == hwnd {
+        let _ = SetForegroundWindow(HWND(previous as *mut _));
+    }
     if let Some(menu) = state(hwnd) {
         menu.callback = None;
         menu.rows.clear();
@@ -508,6 +516,15 @@ pub unsafe fn show(anchor: RECT, dpi: u32, items: Vec<Item>, callback: Box<dyn F
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     let _ = InvalidateRect(Some(hwnd), None, false);
+    // A popup menu takes the focus: that is what lets Esc work and what makes
+    // "click on another window" close it through WM_ACTIVATE. The mouse capture
+    // stays as the fallback for clicks that do not activate anything.
+    let previous = GetForegroundWindow();
+    if previous != hwnd && !previous.is_invalid() {
+        PREVIOUS_FOREGROUND.store(previous.0 as isize, Ordering::Relaxed);
+    }
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(Some(hwnd));
     let _ = SetCapture(hwnd);
 }
 
@@ -661,6 +678,14 @@ unsafe extern "system" fn wndproc(
             hide(hwnd);
             LRESULT(0)
         }
+        // The menu is shown without activation, so "click somewhere else" is
+        // caught through the mouse capture it takes. Anything that steals the
+        // capture (activating another app, a modal dialog) takes the click with
+        // it, and without this the menu would stay on screen for ever.
+        WM_CAPTURECHANGED => {
+            hide(hwnd);
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wparam.0 as u16;
             if key == VK_ESCAPE.0 {
@@ -673,6 +698,10 @@ unsafe extern "system" fn wndproc(
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 hide(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            hide(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {

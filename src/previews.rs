@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::ABE_TOP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -38,6 +39,13 @@ const CARD_GAP: f32 = 8.0;
 const TITLE_HEIGHT: f32 = 22.0;
 const PADDING: f32 = 10.0;
 const MAX_CARDS: usize = 6;
+/// Close button in the card's title strip. DWM composites the thumbnail above
+/// our surface, so the button lives beside the title instead of over the image.
+const CLOSE_SIZE: f32 = 16.0;
+const CLOSE_GLYPH: &str = "\u{E711}";
+const FONT_GLYPHS: PCWSTR = w!("Segoe MDL2 Assets");
+/// Not exported by the `windows` crate as a constant.
+const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 
 const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
 const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
@@ -107,8 +115,12 @@ struct Previews {
     text: Option<ID2D1SolidColorBrush>,
     accent: Option<ID2D1SolidColorBrush>,
     title_format: IDWriteTextFormat,
+    close_format: IDWriteTextFormat,
     cards: Vec<Card>,
     hovered: Option<usize>,
+    close_hovered: Option<usize>,
+    /// Width of the flyout in DIP, so the cards can be centred in it.
+    panel_width: f32,
 }
 
 impl Previews {
@@ -125,8 +137,11 @@ impl Previews {
             text: None,
             accent: None,
             title_format: format(&dwrite)?,
+            close_format: glyph_format(&dwrite)?,
             cards: Vec::new(),
             hovered: None,
+            close_hovered: None,
+            panel_width: 0.0,
         })
     }
 
@@ -202,8 +217,12 @@ impl Previews {
             return;
         }
         let width = CARD_WIDTH * count as f32 + CARD_GAP * (count - 1) as f32;
-        let mut x = PADDING
-            + ((CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32) - width) * 0.5;
+        let panel = if self.panel_width > 0.0 {
+            self.panel_width
+        } else {
+            CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32 + PADDING * 2.0
+        };
+        let mut x = PADDING + ((panel - PADDING * 2.0) - width) * 0.5;
         for card in &mut self.cards {
             card.rect = D2D_RECT_F {
                 left: x,
@@ -310,7 +329,7 @@ impl Previews {
                     &D2D_RECT_F {
                         left: card.rect.left + 6.0,
                         top: card.rect.bottom - TITLE_HEIGHT,
-                        right: card.rect.right - 6.0,
+                        right: card.rect.right - CLOSE_SIZE - 8.0,
                         bottom: card.rect.bottom - 1.0,
                     },
                     brush,
@@ -318,6 +337,31 @@ impl Previews {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
                 target.PopAxisAlignedClip();
+            }
+            // Windows only shows the X once the card is hovered.
+            if hovered {
+                let rect = close_rect(card);
+                if self.close_hovered == Some(index)
+                    && let Some(brush) = &self.accent
+                {
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    target.FillRoundedRectangle(&rounded, brush);
+                }
+                if let Some(brush) = &self.text {
+                    let glyph: Vec<u16> = CLOSE_GLYPH.encode_utf16().collect();
+                    target.DrawText(
+                        &glyph,
+                        &self.close_format,
+                        &rect,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
         }
 
@@ -329,6 +373,40 @@ impl Previews {
             x >= card.rect.left && x < card.rect.right && y >= card.rect.top && y < card.rect.bottom
         })
     }
+
+    fn close_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.cards.iter().position(|card| {
+            let rect = close_rect(card);
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        })
+    }
+}
+
+/// Close button of a card: right end of its title strip.
+fn close_rect(card: &Card) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: card.rect.right - CLOSE_SIZE - 4.0,
+        top: card.rect.bottom - TITLE_HEIGHT + 2.0,
+        right: card.rect.right - 4.0,
+        bottom: card.rect.bottom - 2.0,
+    }
+}
+
+/// Glyph format for the close button.
+unsafe fn glyph_format(factory: &IDWriteFactory) -> windows::core::Result<IDWriteTextFormat> {
+    let format = factory.CreateTextFormat(
+        FONT_GLYPHS,
+        None::<&IDWriteFontCollection>,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        9.0,
+        LOCALE,
+    )?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(format)
 }
 
 /// Shows previews for `windows` (title, handle) anchored above the taskbar.
@@ -345,8 +423,8 @@ pub unsafe fn show(anchor: RECT, dpi: u32, edge: u32, windows: &[(HWND, String)]
     }
 
     let scale = dpi.max(96) as f32 / 96.0;
-    let width =
-        (CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32 + PADDING * 2.0) * scale;
+    let width_dips = CARD_WIDTH * count as f32 + CARD_GAP * (count - 1) as f32 + PADDING * 2.0;
+    let width = width_dips * scale;
     let height = (CARD_HEIGHT + PADDING * 2.0) * scale;
 
     let Some(state) = state(hwnd) else {
@@ -364,6 +442,7 @@ pub unsafe fn show(anchor: RECT, dpi: u32, edge: u32, windows: &[(HWND, String)]
             thumb,
         });
     }
+    state.panel_width = width_dips;
     state.layout();
 
     let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
@@ -404,6 +483,10 @@ pub unsafe fn show(anchor: RECT, dpi: u32, edge: u32, windows: &[(HWND, String)]
         SWP_NOACTIVATE,
     );
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    crate::trace::line(&format!(
+        "previews: {} card(s) at {x},{y} size {total_width}x{total_height}",
+        state.cards.len()
+    ));
     state.update_thumbnails();
     let _ = InvalidateRect(Some(hwnd), None, false);
     VISIBLE.store(true, Ordering::Relaxed);
@@ -414,6 +497,9 @@ pub unsafe fn hide() {
     let handle = WINDOW_HWND.load(Ordering::Relaxed);
     if handle == 0 {
         return;
+    }
+    if VISIBLE.load(Ordering::Relaxed) {
+        crate::trace::line("previews: hidden");
     }
     let hwnd = HWND(handle as *mut _);
     if let Some(state) = state(hwnd) {
@@ -439,7 +525,14 @@ pub unsafe fn contains_pointer() -> bool {
     if GetCursorPos(&mut point).is_err() {
         return false;
     }
-    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+    // The flyout floats a few pixels above the bar; without a margin the
+    // pointer crossing that gap would close it before it can be entered.
+    let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+    let pad = (16.0 * scale).round() as i32;
+    point.x >= rect.left - pad
+        && point.x < rect.right + pad
+        && point.y >= rect.top - pad
+        && point.y < rect.bottom + pad
 }
 
 unsafe fn ensure_window() -> windows::core::Result<HWND> {
@@ -525,12 +618,30 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_MOUSELEAVE_MESSAGE => {
+            // Leaving the flyout closes it, the same rule the taskbar follows.
+            crate::trace::line("previews: pointer left the flyout");
+            hide();
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some(previews) = state(hwnd) {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
                 let (x, y) = mouse_dips(hwnd, lparam);
                 let hovered = previews.card_at(x, y);
-                if hovered != previews.hovered {
+                let close = previews.close_at(x, y);
+                if hovered != previews.hovered || close != previews.close_hovered {
+                    crate::trace::line(&format!(
+                        "previews: hover {hovered:?} close {close:?} at {x},{y}"
+                    ));
                     previews.hovered = hovered;
+                    previews.close_hovered = close;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -538,11 +649,20 @@ unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONUP => {
             let mut target = None;
+            let mut closing = None;
             if let Some(previews) = state(hwnd) {
                 let (x, y) = mouse_dips(hwnd, lparam);
-                if let Some(index) = previews.card_at(x, y) {
+                if let Some(index) = previews.close_at(x, y) {
+                    closing = Some(previews.cards[index].hwnd);
+                } else if let Some(index) = previews.card_at(x, y) {
                     target = Some(previews.cards[index].hwnd);
                 }
+            }
+            if let Some(member) = closing {
+                let _ = PostMessageW(Some(member), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::trace::line("previews: close button");
+                hide();
+                return LRESULT(0);
             }
             hide();
             if let Some(member) = target {
@@ -551,6 +671,21 @@ unsafe extern "system" fn wndproc(
                 }
                 SwitchToThisWindow(member, true);
             }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let mut closing = None;
+            if let Some(previews) = state(hwnd) {
+                let (x, y) = mouse_dips(hwnd, lparam);
+                if let Some(index) = previews.card_at(x, y) {
+                    closing = Some(previews.cards[index].hwnd);
+                }
+            }
+            if let Some(member) = closing {
+                let _ = PostMessageW(Some(member), WM_CLOSE, WPARAM(0), LPARAM(0));
+                crate::trace::line("previews: middle click");
+            }
+            hide();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -621,8 +756,13 @@ mod tests {
                 title_format: crate::gfx::factories()
                     .and_then(|(_, dwrite)| format(&dwrite))
                     .expect("format"),
+                close_format: crate::gfx::factories()
+                    .and_then(|(_, dwrite)| glyph_format(&dwrite))
+                    .expect("glyph format"),
                 cards: Vec::new(),
                 hovered: None,
+                close_hovered: None,
+                panel_width: 0.0,
             }
         };
         for index in 0..3 {
@@ -635,6 +775,7 @@ mod tests {
         }
         previews.layout();
 
+        // Without a measured panel the layout falls back to the widest flyout.
         let full = CARD_WIDTH * MAX_CARDS as f32 + CARD_GAP * (MAX_CARDS - 1) as f32;
         let used = CARD_WIDTH * 3.0 + CARD_GAP * 2.0;
         let expected_left = PADDING + (full - used) * 0.5;
