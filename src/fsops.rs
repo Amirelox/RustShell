@@ -13,7 +13,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -500,11 +500,14 @@ fn run_sources(
                 Conflict::Replace => {}
             }
         }
-        if source.is_dir() && destination.starts_with(&target) && moving {
-            report.failed.push((
-                source.clone(),
-                "cannot move a folder into itself".to_string(),
-            ));
+        if is_same_or_inside(&target, source) {
+            let message = match (moving, source.is_dir()) {
+                (true, true) => "cannot move a folder into itself",
+                (false, true) => "cannot copy a folder into itself",
+                (true, false) => "cannot move a file onto itself",
+                (false, false) => "cannot copy a file onto itself",
+            };
+            report.failed.push((source.clone(), message.to_string()));
             continue;
         }
         report.pairs.push((source.clone(), target.clone()));
@@ -556,6 +559,48 @@ fn run_sources(
 
 fn plan_copy(source: &Path, target: &Path, plan: &mut Plan) -> io::Result<()> {
     plan_tree(source, target, plan, 0)
+}
+
+/// Resolves `path` for comparison even when the final entry does not exist
+/// yet: the nearest existing ancestor is canonicalized (collapsing `.`/`..`
+/// and following links) and the missing tail is re-appended.
+fn resolve_for_compare(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        let Ok(canonical) = fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let tail = path.strip_prefix(ancestor).ok()?;
+        let mut resolved = canonical;
+        for component in tail.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                _ => resolved.push(component.as_os_str()),
+            }
+        }
+        return Some(resolved);
+    }
+    None
+}
+
+/// Whether `path` resolves to `root` itself or to an entry underneath it.
+/// Windows paths compare case-insensitively, and component-wise comparison
+/// keeps `A` from matching `AB`.
+fn is_same_or_inside(path: &Path, root: &Path) -> bool {
+    let (Some(path), Some(root)) = (resolve_for_compare(path), resolve_for_compare(root)) else {
+        return false;
+    };
+    let path: Vec<String> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let root: Vec<String> = root
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    path.starts_with(&root)
 }
 
 fn remove_entry(path: &Path) -> io::Result<(u64, u64)> {
@@ -853,6 +898,131 @@ mod tests {
         progress.cancel();
         let report = copy(&[source], &destination, Conflict::KeepBoth, &progress);
         assert!(report.cancelled);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_folder_into_itself_is_rejected() {
+        let root = scratch("move-self");
+        let source = root.join("A");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("keep.txt"), b"payload").unwrap();
+        fs::write(source.join("sub/nested.txt"), b"nested").unwrap();
+
+        let report = move_paths(
+            std::slice::from_ref(&source),
+            &source,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(!report.failed.is_empty());
+        assert!(source.exists());
+        assert_eq!(fs::read(source.join("keep.txt")).unwrap(), b"payload");
+        assert!(source.join("sub/nested.txt").exists());
+        assert!(!source.join("A").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_folder_into_own_subfolder_is_rejected() {
+        let root = scratch("move-sub");
+        let source = root.join("A");
+        let sub = source.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(source.join("keep.txt"), b"payload").unwrap();
+        fs::write(sub.join("nested.txt"), b"nested").unwrap();
+
+        let report = move_paths(
+            std::slice::from_ref(&source),
+            &sub,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(!report.failed.is_empty());
+        assert!(source.exists());
+        assert_eq!(fs::read(source.join("keep.txt")).unwrap(), b"payload");
+        assert!(sub.join("nested.txt").exists());
+        assert!(!sub.join("A").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_folder_into_sibling_directory_still_succeeds() {
+        let root = scratch("move-sibling");
+        let source = root.join("A");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("keep.txt"), b"payload").unwrap();
+        fs::write(source.join("sub/nested.txt"), b"nested").unwrap();
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+
+        let report = move_paths(
+            std::slice::from_ref(&source),
+            &destination,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(destination.join("A/keep.txt")).unwrap(),
+            b"payload"
+        );
+        assert!(destination.join("A/sub/nested.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_file_onto_itself_with_replace_preserves_content() {
+        let root = scratch("copy-file-self");
+        let source = root.join("note.txt");
+        fs::write(&source, b"payload").unwrap();
+
+        let report = copy(
+            std::slice::from_ref(&source),
+            &root,
+            Conflict::Replace,
+            &Progress::new(),
+        );
+        assert!(!report.failed.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_file_onto_itself_with_replace_preserves_content() {
+        let root = scratch("move-file-self");
+        let source = root.join("note.txt");
+        fs::write(&source, b"payload").unwrap();
+
+        let report = move_paths(
+            std::slice::from_ref(&source),
+            &root,
+            Conflict::Replace,
+            &Progress::new(),
+        );
+        assert!(!report.failed.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"payload");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_folder_into_itself_is_rejected() {
+        let root = scratch("copy-folder-self");
+        let source = root.join("A");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("child.txt"), b"payload").unwrap();
+
+        let report = copy(
+            std::slice::from_ref(&source),
+            &source,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(!report.failed.is_empty());
+        assert!(source.exists());
+        assert_eq!(fs::read(source.join("child.txt")).unwrap(), b"payload");
+        assert!(!source.join("A").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
