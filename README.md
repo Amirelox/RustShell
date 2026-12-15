@@ -40,7 +40,7 @@ RustShell replaces the Windows 11 taskbar with one process written from scratch.
 | Input indicator | ✅ keyboard-layout chip, click cycles the layout | `src/input.rs` |
 | Shell hotkeys | ✅ `Win+T`, `Win+B`, `Win+1…9`, arrow navigation | `src/keyboard.rs` |
 | Progress & badges on buttons | ✅ `RS_NOTIFY_PROGRESS` messages over the tray protocol | `src/progress.rs` |
-| File manager | 🚧 in development — tabs, dual pane, previews, own trash, ZIP64, undo | `src/files.rs`, `src/fsops.rs`, `src/archive.rs` |
+| File manager | ✅ tabs, dual pane, previews, own Recycle Bin, undo, built-in ZIP reader, Explorer verbs | `src/files.rs`, `src/fsops.rs`, `src/archive.rs` |
 
 **Out of scope on purpose:** the desktop (wallpaper, icons), the shell dialogs and File Explorer's own window keep running inside `explorer.exe`. In `--replace` mode RustShell hides only the Explorer taskbars, so a crash in the shell can never take the desktop down. A [wallpaper guard](src/wallpaper.rs) checks at startup that the file configured as wallpaper still exists, so a stale registry reference is reported instead of turning the desktop black the moment the bar reserves its space.
 
@@ -86,7 +86,7 @@ The 16-second reel at the top of this README is designed and rendered entirely i
 | 04 — Control | the notification panel and Quick Settings settle side by side, staggered, as the chapter dashes advance |
 | Outro | the mark reassembles, the wordmark, tagline and repository link appear, everything fades back to the empty canvas — the exact first frame, so the loop has no seam |
 
-The rules the reel follows are the shell's own design tokens: the `#0E0E10` canvas and `#D0000C` accent sampled from the running taskbar, Segoe UI for display and body, Cascadia Mono for tracked labels, cubic ease-out entrances of 240–660 ms, a spring on scale only (`ease-out-back`), 60–75 ms stagger per line, 400 ms exits that drift 20 px while fading — and red reserved for the mark, the accent rule, the active chapter dash and the hover indicator. It renders at 2× (2560×1440) and downsamples with Lanczos for clean edges; the GIF is quantised to a hybrid 256-colour palette (half MEDIANCUT for the dark gradients and text antialiasing, half MAXCOVERAGE for the icon colours, no dithering so frame deltas stay compressible) — 1280×720, 25 fps, ~4 MB.
+The rules the reel follows are the shell's own design tokens: the `#0E0E10` canvas and `#D0000C` accent sampled from the running taskbar, Segoe UI for display and body, Cascadia Mono for tracked labels, cubic ease-out entrances of 240–660 ms, a spring on scale only (`ease-out-back`), 60–75 ms stagger per line, 400 ms exits that drift 20 px while fading — and red reserved for the mark, the accent rule, the active chapter dash and the hover indicator. It renders at 2× (2560×1440) and downsamples with Lanczos for clean edges; the GIF is quantised to a hybrid 256-colour palette (half MEDIANCUT for the dark gradients and text antialiasing, half MAXCOVERAGE for the icon colours, no dithering so frame deltas stay compressible) — 1280×720, 25 fps, ~4 MB. The same system renders two companion pieces: the [Files reel](#file-manager) (the file manager in four chapters) and the [benchmark chart](#file-operations-vs-the-windows-shell) (the speed difference between the engines as a bar race).
 
 ### In the shell
 
@@ -182,6 +182,17 @@ How the fade works: when a flyout becomes visible, `fade_in` switches the window
 ### File manager
 
 `--files` (or the *File manager* entry in the taskbar menu) opens a Direct2D file browser that keeps Explorer's layout: command bar with back/forward/up/refresh/new folder, **tabs**, **dual pane**, breadcrumb address bar, `Ctrl+L` path editing, quick access (including OneDrive, WSL and Recycle Bin), drives, a lazy **directory tree**, a details list with sortable columns, a **preview pane**, `Ctrl+F` filter and a status bar.
+
+<a href="docs/media/files.gif"><img src="docs/media/files.gif" width="880" alt="RustShell Files motion reel — browse with image and text previews, three tabs and dual pane, recursive search, Extract here and the Recycle Bin"></a>
+
+<sub><b>Files reel</b> — browse, arrange, find, operate. Real screenshots captured by <code>tools/files-shots.py</code>, motion design rendered by <code>tools/make-files-media.py</code>.</sub>
+
+| | |
+| --- | --- |
+| <img src="docs/media/files-tabs.png" width="420" alt="Three tabs and the image preview pane"> | <img src="docs/media/files-dual.png" width="420" alt="Dual pane with two folders and two selections"> |
+| **Tabs and preview** — three tabs, live thumbnails, image preview | **Dual pane** — two panes with their own tabs, history and selection |
+| <img src="docs/media/files-search.png" width="420" alt="Recursive search results with relative paths"> | <img src="docs/media/files-trash.png" width="420" alt="The Recycle Bin showing an item's original path"> |
+| **Recursive search** — relative paths, live match count | **Recycle Bin** — our own trash, original paths, restore |
 
 - **Thumbnails and previews** (`src/preview.rs`): images are decoded with WIC on a background worker into premultiplied BGRA and drawn as row thumbnails; the preview pane shows the image with its dimensions, a wrapped text excerpt for source/config/text files, folder item counts and file metadata. Decoded bitmaps are cached and the UI never blocks on a large photo.
 - **Native shell extensions**: *Show more options* (or Shift + right-click) hosts the real `IContextMenu` of the selected items (`src/shellmenu.rs`), so 7-Zip, Git, antivirus and "Open with" entries appear and run unchanged. The normal quick menu is our own Direct2D popup.
@@ -362,32 +373,36 @@ Steady state with two bars is **~89 MB working set, 24 threads, 0 ms of CPU per 
 
 ### File operations vs the Windows shell
 
-`rustshell.exe --bench` builds a 165.9 MB payload in `%TEMP%\rustshell-bench` (1500 × 4 KB files, 8 × 8 MB random blocks, one 96 MB random block), then runs every case with **our engine** and with **`SHFileOperation` — the engine File Explorer itself uses** — in one process, alternating order, 3 runs each plus a warm-up, and reports the median. Nothing is drawn on screen, so it can run while a game is in the foreground.
+<a href="docs/media/benchmark.gif"><img src="docs/media/benchmark.gif" width="880" alt="Animated benchmark chart: RustShell versus the Windows shell for copy, move, delete and extract, then the memory footprint: 101 MB against 714 MB"></a>
+
+<sub><b>Motion chart</b> — the measured numbers as a bar race, then the working set: RustShell Files at 101 MB against explorer.exe plus its four helper processes at 714 MB. Rendered by <code>tools/make-files-media.py</code>.</sub>
+
+`rustshell.exe --bench` builds a 165.9 MB payload in `%TEMP%\rustshell-bench` (1500 × 4 KB files, 8 × 8 MB random blocks, one 96 MB random block), then runs every case with **our engine** and with **`SHFileOperation` — the engine File Explorer itself uses** — in one process, alternating order, 3 runs each plus a warm-up, and reports the median. Nothing is drawn on screen, so it can run while a game is in the foreground. Median of the run from 2026-12-15:
 
 ```
 case        engine          time        MB/s      files/s
 -----------------------------------------------------------
-copy        RustShell         886ms     187.3         1708
-            Windows shell     5.72s      29.0          264
-            -> speed-up x6.45
-move        RustShell           1ms       0.0          738
-            Windows shell     402ms     413.1         3758
-            -> speed-up x296.29
-delete      RustShell         275ms     603.0         5501
-            Windows shell     941ms     176.2         1603
-            -> speed-up x3.42
-extract     RustShell         674ms     245.9         2238
-            tar.exe           805ms     206.0            0
-            -> speed-up x1.19
-list        RustShell           2ms         -       928908   (1500 entries)
-duplicate   RustShell          78ms    1223.3           25   (96 MB next to itself)
+copy        RustShell         781ms     212.3         1936
+            Windows shell     7.92s      20.9          190
+            -> speed-up x10.14
+move        RustShell           3ms       0.0          331
+            Windows shell     445ms     373.1         3394
+            -> speed-up x147.31
+delete      RustShell         431ms     384.5         3508
+            Windows shell     1.50s     110.5         1005
+            -> speed-up x3.48
+extract     RustShell         838ms     197.9         1800
+            tar.exe           1.23s     135.1            0
+            -> speed-up x1.46
+list        RustShell           1ms         -      1146701   (1500 entries)
+duplicate   RustShell         136ms     705.7           15   (96 MB next to itself)
 ```
 
-- **Copy** wins by ~6–10× depending on Defender/disk load: 1 MiB chunks, no per-file `fsync`, timestamps applied through the handle that is already open, and the files spread over cores (largest first, so one huge file never becomes the tail).
-- **Move** on the same volume is a `rename`, so it is effectively instant — the shell pays hundreds of milliseconds before it starts.
-- **Delete** wins ~3.4× (recursive `remove_file`/`remove_dir` versus the shell's typed-item loop).
-- **Extraction** is faster than `tar.exe` (~1.2× on this run): stored DEFLATE blocks are copied in bulk straight from the mapped archive, Huffman fast tables are sized to the actual longest code, fixed tables are built once, timestamps are cached per worker, and archives dominated by small files cap extraction at 4 workers because NTFS/antivirus scanning gets slower with more threads. A 165 MB archive takes ~0.67 s (~246 MB/s).
-- Absolute numbers vary a lot when the machine is busy or antivirus scans the created files (the runs above were taken while other work was running); compare the ratios.
+- **Copy** wins by ~6–10× depending on Defender/disk load — 10.1× in this run (212 MB/s against 21 MB/s): 1 MiB chunks, no per-file `fsync`, timestamps applied through the handle that is already open, and the files spread over cores (largest first, so one huge file never becomes the tail).
+- **Move** on the same volume is a `rename`, so it is effectively instant (3 ms) — the shell spends 445 ms before it moves anything.
+- **Delete** wins ~3.5× (recursive `remove_file`/`remove_dir` versus the shell's typed-item loop).
+- **Extraction** is faster than `tar.exe` (1.46× in this run: 838 ms against 1.23 s for the 165 MB archive, ~198 MB/s): stored DEFLATE blocks are copied in bulk straight from the mapped archive, Huffman fast tables are sized to the actual longest code, fixed tables are built once, timestamps are cached per worker, and archives dominated by small files cap extraction at 4 workers because NTFS/antivirus scanning gets slower with more threads.
+- Absolute numbers vary a lot when the machine is busy or antivirus scans the created files — an earlier run on the same machine, taken while other work was running, showed copy ×6.45, move ×296, delete ×3.42 and extract ×1.19. Compare the ratios, not the milliseconds.
 
 ### Browsing: enumeration, RAM and idle CPU
 
@@ -450,6 +465,16 @@ python tools\make-motion.py encode         # re-encode existing frames
 
 Storyboard, easing curves, palette and encoding notes live in the module docstring at the top of the file.
 
+**The Files reel and the benchmark chart** — `tools/files-shots.py` starts a throw-away `rustshell.exe --files-only` window on `C:\Users\amirm\RustShellDemo` (a demo folder it creates: generated images, copies of the repository sources, ZIP archives), drives it with real mouse and keyboard input and saves the screenshots above. `tools/make-files-media.py` then renders both reels from those screenshots and the `--bench` numbers:
+
+```powershell
+python tools\files-shots.py                # capture docs\media\files-*.png (~50 s)
+python tools\make-files-media.py           # render + encode files.gif and benchmark.gif (~2 min)
+python tools\make-files-media.py files     # only the file manager reel
+python tools\make-files-media.py bench     # only the benchmark chart
+python tools\make-files-media.py preview files 3.2 7.4 12.1
+```
+
 ### Helper scripts
 
 | Script | Purpose |
@@ -466,6 +491,8 @@ Storyboard, easing curves, palette and encoding notes live in the module docstri
 | `tools\dump-windows.ps1`, `tools\show-state.ps1` | window inventory and shell state dumps |
 | `tools\make-media.py`, `tools\fastgrab.py` | live-shell screenshots and the walkthrough GIF |
 | `tools\make-motion.py` | renders the motion reel (`docs\media\motion.gif`) from code |
+| `tools\files-shots.py` | captures the file manager screenshots (`docs\media\files-*.png`) from a throw-away `--files-only` window |
+| `tools\make-files-media.py` | renders the Files reel (`files.gif`) and the benchmark chart (`benchmark.gif`) |
 
 ### Trace log
 
