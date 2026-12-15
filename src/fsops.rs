@@ -1,0 +1,858 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+//! File operation engine: copy, move, duplicate, delete and extract.
+//!
+//! Everything here is done by this process — no `SHFileOperation`, no
+//! `IFileOperation`, no Explorer dialog, no Explorer conflict policy. The tree
+//! is walked here, files are copied in 1 MiB chunks, progress is byte exact and
+//! cancellation is honoured between chunks.
+//!
+//! The trade-off is explicit: `Delete` is permanent (there is no Recycle Bin
+//! without the shell), so the UI asks before calling it.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows::Win32::Foundation::{FILETIME, HANDLE, SYSTEMTIME};
+use windows::Win32::Storage::FileSystem::SetFileTime;
+use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+
+/// Copy granularity. 1 MiB keeps the syscall count low without pinning a large
+/// working set per concurrent operation.
+const CHUNK: usize = 1 << 20;
+
+/// Live progress of a running operation, shared between the worker thread and
+/// the UI. All counters are monotonically increasing.
+pub struct Progress {
+    pub total_bytes: AtomicU64,
+    pub done_bytes: AtomicU64,
+    pub total_items: AtomicU64,
+    pub done_items: AtomicU64,
+    pub cancelled: AtomicBool,
+    phase: Mutex<String>,
+    current: Mutex<String>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            total_bytes: AtomicU64::new(0),
+            done_bytes: AtomicU64::new(0),
+            total_items: AtomicU64::new(0),
+            done_items: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            phase: Mutex::new(String::new()),
+            current: Mutex::new(String::new()),
+        }
+    }
+}
+
+impl Progress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_phase(&self, text: impl Into<String>) {
+        if let Ok(mut phase) = self.phase.lock() {
+            *phase = text.into();
+        }
+    }
+
+    #[allow(dead_code)] // mirrored in the status bar through `Job::verb`
+    pub fn phase(&self) -> String {
+        self.phase
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+    pub fn set_current(&self, text: impl Into<String>) {
+        if let Ok(mut current) = self.current.lock() {
+            *current = text.into();
+        }
+    }
+
+    pub fn current(&self) -> String {
+        self.current
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn percent(&self) -> u32 {
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        if total == 0 {
+            let items = self.total_items.load(Ordering::Relaxed);
+            if items == 0 {
+                return 0;
+            }
+            let done = self.done_items.load(Ordering::Relaxed);
+            return ((done.min(items) * 100) / items) as u32;
+        }
+        let done = self.done_bytes.load(Ordering::Relaxed).min(total);
+        ((done * 100) / total) as u32
+    }
+
+    pub fn advance(&self, bytes: u64) {
+        self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn finish_item(&self) {
+        self.done_items.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn add_total(&self, bytes: u64, items: u64) {
+        self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.total_items.fetch_add(items, Ordering::Relaxed);
+    }
+}
+
+/// What to do when the destination name already exists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Conflict {
+    /// Explorer's default: `name - Copy`, then `name - Copy (2)`.
+    KeepBoth,
+    /// Overwrite files and merge folders.
+    Replace,
+    /// Leave the existing entry alone and skip every conflicting name.
+    #[allow(dead_code)] // exposed for the "skip existing" policy the menu can add
+    Skip,
+}
+
+#[derive(Default, Debug)]
+pub struct Report {
+    pub items: u64,
+    pub bytes: u64,
+    pub cancelled: bool,
+    pub failed: Vec<(PathBuf, String)>,
+    pub skipped: u64,
+    /// `(source, target)` for every entry the operation planned to create or
+    /// move, in input order. The UI uses it to build an undo record.
+    pub pairs: Vec<(PathBuf, PathBuf)>,
+    /// Targets that did not exist before the operation (safe to delete on undo).
+    pub created: Vec<PathBuf>,
+}
+
+impl Report {
+    pub fn summary(&self) -> String {
+        let mut text = if self.items == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{} items", self.items)
+        };
+        if self.bytes > 0 {
+            text.push_str(&format!(" ({})", crate::files::format_size(self.bytes)));
+        }
+        if self.skipped > 0 {
+            text.push_str(&format!(", {} skipped", self.skipped));
+        }
+        if !self.failed.is_empty() {
+            text.push_str(&format!(", {} failed", self.failed.len()));
+        }
+        if self.cancelled {
+            text.push_str(", cancelled");
+        }
+        text
+    }
+
+    pub fn first_error(&self) -> Option<String> {
+        self.failed
+            .first()
+            .map(|(path, error)| format!("{}: {error}", path.display()))
+    }
+}
+
+/// Sums the sizes of everything under `paths` so the progress bar has a total
+/// before the first byte is copied.
+/// Bytes of files and total items under `path`, for a trash operation that only
+/// renames.
+pub fn measure_path(path: &Path) -> (u64, u64) {
+    let (mut bytes, mut items) = (0, 0);
+    measure_entry(path, &mut bytes, &mut items, 0);
+    (bytes, items)
+}
+
+pub fn measure(paths: &[PathBuf], progress: &Arc<Progress>) {
+    let mut bytes = 0u64;
+    let mut items = 0u64;
+    for path in paths {
+        measure_entry(path, &mut bytes, &mut items, 0);
+    }
+    progress.add_total(bytes, items);
+}
+
+fn measure_entry(path: &Path, bytes: &mut u64, items: &mut u64, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.is_dir() {
+        *items += 1;
+        let Ok(read) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in read.flatten() {
+            measure_entry(&entry.path(), bytes, items, depth + 1);
+        }
+    } else {
+        *items += 1;
+        *bytes += metadata.len();
+    }
+}
+
+/// How many worker threads to use: the machine's parallelism, capped, and
+/// overridable with `RUSTSHELL_WORKERS` for measurement.
+pub fn workers_for(items: usize) -> usize {
+    let base = std::env::var("RUSTSHELL_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(4)
+        });
+    base.clamp(1, 16).min(items.max(1))
+}
+
+/// One file to copy: everything needed is collected up front so the workers do
+/// no metadata calls of their own.
+struct FileJob {
+    source: PathBuf,
+    target: PathBuf,
+    size: u64,
+    modified: Option<FILETIME>,
+}
+
+/// Flat description of a copy: directories first, then files. Walking and
+/// writing are separated so the write phase can run on several threads.
+#[derive(Default)]
+struct Plan {
+    dirs: Vec<(PathBuf, PathBuf)>,
+    files: Vec<FileJob>,
+    items: u64,
+    bytes: u64,
+}
+
+fn plan_tree(source: &Path, target: &Path, plan: &mut Plan, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path nested too deeply",
+        ));
+    }
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.is_dir() {
+        plan.dirs.push((source.to_path_buf(), target.to_path_buf()));
+        plan.items += 1;
+        let mut children: Vec<PathBuf> = Vec::new();
+        if let Ok(read) = fs::read_dir(source) {
+            for entry in read.flatten() {
+                children.push(entry.path());
+            }
+        }
+        children.sort();
+        for child in children {
+            let name = child
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(""));
+            plan_tree(&child, &target.join(name), plan, depth + 1)?;
+        }
+    } else {
+        plan.items += 1;
+        plan.bytes += metadata.len();
+        plan.files.push(FileJob {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            size: metadata.len(),
+            modified: metadata.modified().ok().and_then(to_filetime),
+        });
+    }
+    Ok(())
+}
+
+/// Writes the plan. Directories are created on this thread (they are cheap and
+/// must exist before the files land), then the files are spread over `workers`
+/// threads — that is what hides the per-file open/write/close latency of an
+/// archive-sized copy.
+fn execute(plan: &Plan, progress: &Arc<Progress>) -> (u64, u64, Vec<(PathBuf, String)>, bool) {
+    let mut failed: Vec<(PathBuf, String)> = Vec::new();
+    for (source, target) in &plan.dirs {
+        if let Err(error) = fs::create_dir_all(target) {
+            failed.push((source.clone(), error.to_string()));
+        }
+    }
+
+    // Largest first: a single huge file must not end up as the tail that runs
+    // alone after the small ones are finished.
+    let mut order: Vec<usize> = (0..plan.files.len()).collect();
+    order.sort_by(|left, right| plan.files[*right].size.cmp(&plan.files[*left].size));
+
+    let workers = workers_for(plan.files.len());
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let done_bytes = std::sync::atomic::AtomicU64::new(0);
+    let done_items = std::sync::atomic::AtomicU64::new(0);
+    let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if progress.is_cancelled() {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(job_index) = order.get(index) else {
+                        break;
+                    };
+                    let job = &plan.files[*job_index];
+                    match copy_job(job, progress) {
+                        Ok(bytes) => {
+                            done_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                            done_items.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            let interrupted = error.kind() == io::ErrorKind::Interrupted;
+                            if let Ok(mut list) = errors.lock() {
+                                list.push((job.source.clone(), error.to_string()));
+                            }
+                            if interrupted {
+                                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    done_items.fetch_add(plan.dirs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(list) = errors.lock() {
+        failed.extend(list.iter().cloned());
+    }
+    (
+        done_items.load(std::sync::atomic::Ordering::Relaxed),
+        done_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        failed,
+        cancelled.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn copy_job(job: &FileJob, progress: &Arc<Progress>) -> io::Result<u64> {
+    let mut input = File::open(&job.source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&job.target)?;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut written = 0u64;
+    loop {
+        if progress.is_cancelled() {
+            drop(output);
+            let _ = fs::remove_file(&job.target);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        written += read as u64;
+        progress.advance(read as u64);
+    }
+    if written != job.size {
+        let _ = output.set_len(written);
+    }
+    // The timestamp is applied through the handle we already hold: no second
+    // open, and no `sync_all` — flushing every file to disk is what made a
+    // 1500-file copy crawl.
+    if let Some(modified) = job.modified {
+        unsafe {
+            let _ = SetFileTime(
+                HANDLE(output.as_raw_handle() as *mut _),
+                None,
+                None,
+                Some(&modified),
+            );
+        }
+    }
+    drop(output);
+    progress.finish_item();
+    Ok(written)
+}
+
+pub fn copy(
+    sources: &[PathBuf],
+    destination: &Path,
+    conflict: Conflict,
+    progress: &Arc<Progress>,
+) -> Report {
+    progress.set_phase("Copying");
+    run_sources(sources, destination, conflict, progress, false)
+}
+
+pub fn move_paths(
+    sources: &[PathBuf],
+    destination: &Path,
+    conflict: Conflict,
+    progress: &Arc<Progress>,
+) -> Report {
+    progress.set_phase("Moving");
+    run_sources(sources, destination, conflict, progress, true)
+}
+
+/// Copies every source next to itself, with Explorer's `- Copy` suffix.
+pub fn duplicate(sources: &[PathBuf], progress: &Arc<Progress>) -> Report {
+    progress.set_phase("Duplicating");
+    let mut report = Report::default();
+    let mut plan = Plan::default();
+    for source in sources {
+        let Some(parent) = source.parent() else {
+            continue;
+        };
+        let target = unique_name(parent, source);
+        report.pairs.push((source.clone(), target.clone()));
+        report.created.push(target.clone());
+        if let Err(error) = plan_copy(source, &target, &mut plan) {
+            report.failed.push((source.clone(), error.to_string()));
+        }
+    }
+    let (items, bytes, failed, cancelled) = execute(&plan, progress);
+    report.items = items;
+    report.bytes = bytes;
+    report.failed.extend(failed);
+    report.cancelled = cancelled;
+    report
+}
+
+pub fn delete(sources: &[PathBuf], progress: &Arc<Progress>) -> Report {
+    progress.set_phase("Deleting");
+    let mut report = Report::default();
+    for source in sources {
+        match remove_entry(source) {
+            Ok((items, bytes)) => {
+                report.items += items;
+                report.bytes += bytes;
+                progress.advance(bytes);
+                for _ in 0..items {
+                    progress.finish_item();
+                }
+            }
+            Err(error) => report.failed.push((source.clone(), error.to_string())),
+        }
+        if progress.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+    }
+    report
+}
+
+fn run_sources(
+    sources: &[PathBuf],
+    destination: &Path,
+    conflict: Conflict,
+    progress: &Arc<Progress>,
+    moving: bool,
+) -> Report {
+    let mut report = Report::default();
+    let mut plan = Plan::default();
+    let mut removals: Vec<PathBuf> = Vec::new();
+    for source in sources {
+        if progress.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        let mut target = destination.join(name);
+        let mut existed = false;
+        if target.exists() {
+            existed = true;
+            match conflict {
+                Conflict::Skip => {
+                    report.skipped += 1;
+                    continue;
+                }
+                Conflict::KeepBoth => {
+                    target = unique_name(destination, source);
+                    existed = false;
+                }
+                Conflict::Replace => {}
+            }
+        }
+        if source.is_dir() && destination.starts_with(&target) && moving {
+            report.failed.push((
+                source.clone(),
+                "cannot move a folder into itself".to_string(),
+            ));
+            continue;
+        }
+        report.pairs.push((source.clone(), target.clone()));
+        if !existed {
+            report.created.push(target.clone());
+        }
+        // Same volume: a rename is free. No tree walk on either side — the
+        // caller already measured the sources, so the byte count comes from
+        // there instead of re-reading 1500 directory entries.
+        if moving && fs::rename(source, &target).is_ok() {
+            let total = progress.total_bytes.load(Ordering::Relaxed);
+            let done = progress.done_bytes.load(Ordering::Relaxed);
+            let bytes = total.saturating_sub(done);
+            progress.advance(bytes);
+            report.items += 1;
+            report.bytes += bytes;
+            continue;
+        }
+        if let Err(error) = plan_copy(source, &target, &mut plan) {
+            report.failed.push((source.clone(), error.to_string()));
+        }
+        if moving {
+            removals.push(source.clone());
+        }
+    }
+
+    let (items, bytes, failed, cancelled) = execute(&plan, progress);
+    report.items += items;
+    report.bytes += bytes;
+    report.failed.extend(failed);
+    report.cancelled |= cancelled;
+
+    // Only remove the sources once their copies are safely written, and never
+    // for a folder that had a failed child.
+    if moving && !report.cancelled {
+        for source in removals {
+            let blocked = report
+                .failed
+                .iter()
+                .any(|(path, _)| path.starts_with(&source));
+            if blocked {
+                continue;
+            }
+            let _ = remove_entry(&source);
+        }
+    }
+    report
+}
+
+fn plan_copy(source: &Path, target: &Path, plan: &mut Plan) -> io::Result<()> {
+    plan_tree(source, target, plan, 0)
+}
+
+fn remove_entry(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
+    if metadata.permissions().readonly() {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
+    if metadata.is_dir() {
+        let mut items = 1u64;
+        let mut bytes = 0u64;
+        let mut children: Vec<PathBuf> = Vec::new();
+        if let Ok(read) = fs::read_dir(path) {
+            for entry in read.flatten() {
+                children.push(entry.path());
+            }
+        }
+        for child in children {
+            let (child_items, child_bytes) = remove_entry(&child)?;
+            items += child_items;
+            bytes += child_bytes;
+        }
+        fs::remove_dir(path)?;
+        Ok((items, bytes))
+    } else {
+        let bytes = metadata.len();
+        fs::remove_file(path)?;
+        Ok((1, bytes))
+    }
+}
+
+/// `report.docx` -> `report - Copy.docx`, then `report - Copy (2).docx`.
+pub fn unique_name(directory: &Path, source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let extension = source
+        .extension()
+        .map(|value| value.to_string_lossy().to_string());
+    let compose = |suffix: &str| match &extension {
+        Some(extension) if !extension.is_empty() => {
+            directory.join(format!("{stem}{suffix}.{extension}"))
+        }
+        _ => directory.join(format!("{stem}{suffix}")),
+    };
+    let mut candidate = compose(" - Copy");
+    let mut counter = 2;
+    while candidate.exists() {
+        candidate = compose(&format!(" - Copy ({counter})"));
+        counter += 1;
+    }
+    candidate
+}
+
+fn to_filetime(time: SystemTime) -> Option<FILETIME> {
+    let since_epoch = time.duration_since(UNIX_EPOCH).ok()?;
+    // 100 ns ticks between 1601-01-01 and 1970-01-01.
+    const EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+    let ticks = EPOCH_OFFSET
+        .checked_add(since_epoch.as_secs().checked_mul(10_000_000)?)?
+        .checked_add((since_epoch.subsec_nanos() as u64) / 100)?;
+    Some(FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    })
+}
+
+/// Local calendar time to `FILETIME`, which is what the ZIP reader needs to
+/// restore a DOS timestamp.
+pub fn filetime_from_parts(
+    year: u32,
+    month: u32,
+    day: u32,
+    hours: u32,
+    minutes: u32,
+    seconds: u32,
+) -> Option<FILETIME> {
+    if !(1601..=3000).contains(&year) || month == 0 || month > 12 || day == 0 || day > 31 {
+        return None;
+    }
+    let local = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: month as u16,
+        wDay: day as u16,
+        wHour: hours.min(23) as u16,
+        wMinute: minutes.min(59) as u16,
+        wSecond: seconds.min(59) as u16,
+        wMilliseconds: 0,
+        ..Default::default()
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut filetime = FILETIME::default();
+    unsafe {
+        if TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).is_err() {
+            return None;
+        }
+        if SystemTimeToFileTime(&utc, &mut filetime).is_err() {
+            return None;
+        }
+    }
+    Some(filetime)
+}
+
+/// Keeps the last progress emission under control when a caller wants to
+/// refresh UI at a fixed rate. Currently unused by the manager itself but kept
+/// for callers that want throttled repaints.
+#[allow(dead_code)]
+pub struct Rate {
+    last: std::time::Instant,
+    interval: Duration,
+}
+
+#[allow(dead_code)]
+impl Rate {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            last: std::time::Instant::now() - interval,
+            interval,
+        }
+    }
+
+    pub fn ready(&mut self) -> bool {
+        if self.last.elapsed() >= self.interval {
+            self.last = std::time::Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("rustshell-fsops-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn unique_name_uses_copy_suffix() {
+        let root = scratch("unique");
+        let source = root.join("report.docx");
+        fs::write(&source, b"x").unwrap();
+        let first = unique_name(&root, &source);
+        assert_eq!(first.file_name().unwrap(), "report - Copy.docx");
+        fs::write(&first, b"x").unwrap();
+        let second = unique_name(&root, &source);
+        assert_eq!(second.file_name().unwrap(), "report - Copy (2).docx");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_walks_directories_and_reports_bytes() {
+        let root = scratch("copy");
+        let source = root.join("tree");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("a.txt"), vec![7u8; 2048]).unwrap();
+        fs::write(source.join("nested/b.txt"), vec![7u8; 1024]).unwrap();
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+
+        let progress = Progress::new();
+        measure(&[source.clone()], &progress);
+        let report = copy(&[source], &destination, Conflict::KeepBoth, &progress);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        // tree + a.txt + nested + nested/b.txt
+        assert_eq!(report.items, 4);
+        assert_eq!(report.bytes, 3072);
+        assert!(destination.join("tree/a.txt").exists());
+        assert!(destination.join("tree/nested/b.txt").exists());
+        assert_eq!(progress.percent(), 100);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reports_pairs_and_created_targets_for_undo() {
+        let root = scratch("undo-report");
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        let source = root.join("note.txt");
+        fs::write(&source, b"hello").unwrap();
+        let report = copy(
+            &[source.clone()],
+            &destination,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.pairs.len(), 1);
+        assert_eq!(report.pairs[0].0, source);
+        assert_eq!(report.pairs[0].1, destination.join("note.txt"));
+        assert_eq!(report.created, vec![destination.join("note.txt")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_both_never_overwrites() {
+        let root = scratch("keepboth");
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        let source = root.join("note.txt");
+        fs::write(&source, b"second").unwrap();
+        fs::write(destination.join("note.txt"), b"first").unwrap();
+
+        let report = copy(
+            &[source],
+            &destination,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read(destination.join("note.txt")).unwrap(), b"first");
+        assert!(destination.join("note - Copy.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_overwrites_existing_file() {
+        let root = scratch("replace");
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        let source = root.join("note.txt");
+        fs::write(&source, b"second").unwrap();
+        fs::write(destination.join("note.txt"), b"first").unwrap();
+
+        let report = copy(&[source], &destination, Conflict::Replace, &Progress::new());
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read(destination.join("note.txt")).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_removes_the_source() {
+        let root = scratch("move");
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        let source = root.join("thing.txt");
+        fs::write(&source, b"payload").unwrap();
+        let report = move_paths(
+            &[source.clone()],
+            &destination,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!source.exists());
+        assert_eq!(fs::read(destination.join("thing.txt")).unwrap(), b"payload");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_copies_next_to_the_source() {
+        let root = scratch("duplicate");
+        let source = root.join("alpha.bin");
+        fs::write(&source, vec![1u8; 4096]).unwrap();
+        let report = duplicate(&[source.clone()], &Progress::new());
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(root.join("alpha - Copy.bin").exists());
+        assert_eq!(report.bytes, 4096);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_removes_trees() {
+        let root = scratch("delete");
+        let tree = root.join("gone");
+        fs::create_dir_all(tree.join("deep")).unwrap();
+        fs::write(tree.join("deep/file.txt"), b"x").unwrap();
+        let report = delete(&[tree.clone()], &Progress::new());
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!tree.exists());
+        assert_eq!(report.items, 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancellation_stops_between_chunks() {
+        let root = scratch("cancel");
+        let source = root.join("big.bin");
+        fs::write(&source, vec![3u8; CHUNK * 3]).unwrap();
+        let destination = root.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        let progress = Progress::new();
+        progress.cancel();
+        let report = copy(&[source], &destination, Conflict::KeepBoth, &progress);
+        assert!(report.cancelled);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

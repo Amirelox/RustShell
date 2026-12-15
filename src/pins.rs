@@ -8,7 +8,33 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_RECENT: usize = 12;
-const HEADER: &str = "rustshell-apps\t1";
+/// v2 adds the built-in RustShell Files taskbar pin (migrated once from v1).
+const HEADER: &str = "rustshell-apps\t2";
+const RUSTSHELL_PIN_NAME: &str = "RustShell Files";
+
+/// Full path of the running `rustshell.exe`. The built-in taskbar pin and the
+/// "is this our own app?" checks use it.
+pub fn own_executable() -> String {
+    std::env::current_exe()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// True when `path` points at the running shell. Launching such a pin opens
+/// the file manager inside this process instead of spawning a second taskbar.
+pub fn is_own_executable(path: &str) -> bool {
+    let own = own_executable();
+    !own.is_empty() && own.eq_ignore_ascii_case(path)
+}
+
+fn own_pin(exe: &str) -> Entry {
+    Entry {
+        name: RUSTSHELL_PIN_NAME.to_string(),
+        path: exe.to_string(),
+        launches: 1,
+        last_used: 0,
+    }
+}
 
 /// Bumped on every write so the taskbar can reload pins changed by the Start
 /// menu (and vice versa) without polling the file.
@@ -141,24 +167,46 @@ pub fn defaults() -> Vec<Entry> {
 
 impl Pins {
     pub fn load() -> Self {
+        let own = own_executable();
         match std::fs::read_to_string(store_path()) {
             Ok(text) => {
-                let pins = Self::parse(&text);
-                if pins.pinned.is_empty() && pins.recent.is_empty() {
-                    Self::seeded()
-                } else {
-                    pins
+                let (pins, write) = Self::migrate(&text, &own);
+                if write {
+                    pins.save();
                 }
+                pins
             }
-            Err(_) => Self::seeded(),
+            Err(_) => Self::seeded_with(&own),
         }
     }
 
-    fn seeded() -> Self {
+    /// Parses a store and upgrades old files once: v2 adds the "RustShell Files"
+    /// taskbar pin so the shell's own app is visible on the bar right away.
+    /// A v2 file is never rewritten, so unpinning it sticks across restarts.
+    fn migrate(text: &str, own_exe: &str) -> (Self, bool) {
+        let legacy = !text.starts_with(HEADER);
+        let mut pins = Self::parse(text);
+        if pins.pinned.is_empty() && pins.recent.is_empty() && pins.taskbar.is_empty() {
+            pins = Self::seeded_with(own_exe);
+        }
+        if legacy {
+            if !own_exe.is_empty() && !pins.is_taskbar_pinned(own_exe) {
+                pins.taskbar.insert(0, own_pin(own_exe));
+            }
+            return (pins, true);
+        }
+        (pins, false)
+    }
+
+    fn seeded_with(own_exe: &str) -> Self {
+        let mut taskbar = Vec::new();
+        if !own_exe.is_empty() {
+            taskbar.push(own_pin(own_exe));
+        }
         Self {
             pinned: defaults(),
             recent: Vec::new(),
-            taskbar: Vec::new(),
+            taskbar,
         }
     }
 
@@ -454,5 +502,39 @@ mod tests {
         let pins = Pins::parse("P\tZly\tname\tc:\\x.exe\n");
         assert_eq!(pins.pinned[0].name, "Zly");
         assert_eq!(pins.pinned[0].path, "name");
+    }
+
+    #[test]
+    fn migrates_legacy_store_with_own_taskbar_pin() {
+        let legacy = "rustshell-apps\t1\nP\tNotepad\tc:\\notepad.exe\n";
+        let own = "c:\\apps\\rustshell.exe";
+        let (pins, write) = Pins::migrate(legacy, own);
+        assert!(write, "legacy store must be rewritten once");
+        assert_eq!(pins.taskbar.len(), 1);
+        assert_eq!(pins.taskbar[0].name, "RustShell Files");
+        assert_eq!(pins.taskbar[0].path, own);
+        assert!(pins.is_taskbar_pinned("C:\\Apps\\RustShell.exe"));
+
+        let current = pins.render();
+        let (again, write_again) = Pins::migrate(&current, own);
+        assert!(!write_again, "v2 stores are not migrated again");
+        assert_eq!(again.taskbar.len(), 1);
+
+        let unpinned = format!("{HEADER}\nP\tNotepad\tc:\\notepad.exe\n");
+        let (after, write_after) = Pins::migrate(&unpinned, own);
+        assert!(!write_after);
+        assert!(
+            after.taskbar.is_empty(),
+            "unpinning the built-in pin must stick"
+        );
+    }
+
+    #[test]
+    fn fresh_store_pins_rustshell_files_on_the_taskbar() {
+        let pins = Pins::seeded_with("c:\\apps\\rustshell.exe");
+        assert_eq!(pins.taskbar.len(), 1);
+        assert_eq!(pins.taskbar[0].name, "RustShell Files");
+        let empty = Pins::seeded_with("");
+        assert!(empty.taskbar.is_empty());
     }
 }

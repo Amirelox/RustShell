@@ -20,7 +20,6 @@
 ---
 
 ## 1. Rdzeń — to już jest w repo
-
 | Moduł | Status | Plik | Co robi | Ograniczenia |
 | --- | --- | --- | --- | --- |
 | Pasek zadań | ✅ | [taskbar.rs](../src/taskbar.rs) | pasek per monitor, AppBar/overlay, auto-hide, ukrywanie na pełnym ekranie | rezerwacja work area czeka na decyzję (plan 8.3) |
@@ -45,8 +44,7 @@
 | Audio / bateria | ✅ | [audio.rs](../src/audio.rs) | Core Audio, jasność, bateria | brak miksera per aplikacja |
 | Wskaźnik języka | ✅ | [input.rs](../src/input.rs) | chip `EN`/`PL`, `WM_INPUTLANGCHANGE` | — |
 | Motyw i akcent | ✅ | [theme.rs](../src/theme.rs) | ciemny/jasny, akcent DWM, wysoki kontrast | Mica tylko na oknach flyoutów |
-| Ustawienia paska | ✅ | [settings.rs](../src/settings.rs) | rejestr na żywo + `taskbar.json` | — |
-| Guard tapety | ✅ | [wallpaper.rs](../src/wallpaper.rs) | wykrywa martwe odwołanie do tapety | nie ustawia tapety poza naprawą |
+| Ustawienia paska | ✅ | [settings.rs](../src/settings.rs) | rejestr na żywo + `taskbar.json` | — || Guard tapety | ✅ | [wallpaper.rs](../src/wallpaper.rs) | wykrywa martwe odwołanie do tapety | nie ustawia tapety poza naprawą |
 | Skróty klawiszowe | 🟡 | [keyboard.rs](../src/keyboard.rs) | `Win+T`, `Win+B`, `Win+1..9` | Explorer blokuje poza trybem replace |
 | Animacje | ✅ | [anim.rs](../src/anim.rs) | fade-in, respektuje „reduce motion” | — |
 | Tooltip | ✅ | [tooltip.rs](../src/tooltip.rs) | jedna linia, tray i przyciski | — |
@@ -54,6 +52,10 @@
 | Bootstrap i flagi | ✅ | [main.rs](../src/main.rs) | host message-only, DPI, COM, flagi demo | — |
 | Tryb `--replace` | ✅ | [taskbar.rs](../src/taskbar.rs) + [tools/](../tools) | ukrycie pasków Explorera, restore, watchdog 1 Hz | pełny shell jeszcze nie |
 | Autostart | ✅ | [install-autostart.ps1](../tools/install-autostart.ps1) | start `--replace` przy logowaniu | — |
+| Menedżer plików | ✅ | [files.rs](../src/files.rs) | nawigacja, breadcrumb, Quick access, dyski, sortowanie, filtr, zmiana nazwy, progres, anulowanie, **karty, dual pane, drzewo katalogów, miniatury i panel podglądu, kosz, undo + kolejka operacji, wyszukiwanie rekurencyjne, OneDrive/UNC/WSL, host menu powłoki** | brak drag & drop z nas do Eksploratora, siatki miniatur i podglądu hex |
+| Silnik operacji plikowych | ✅ | [fsops.rs](../src/fsops.rs) + [trash.rs](../src/trash.rs) | kopiowanie (równoległe), przenoszenie, duplikacja, usuwanie, własny kosz z przywracaniem — własny kod, bez powłoki | brak zapisu archiwów |
+| Archiwa ZIP | ✅ | [archive.rs](../src/archive.rs) | odczyt ZIP + **ZIP64**, mapowanie w pamięć, własny DEFLATE (szybkie tabele, bloki stored kopiowane hurtowo, adaptacyjna liczba wątków), rozpakowywanie równoległe | brak tworzenia archiwów, metod innych niż store/deflate |
+| Benchmark silnika | ✅ | [bench.rs](../src/bench.rs) | `--bench`: nasz silnik kontra `SHFileOperation` i `tar.exe`, mediana z 3 przebiegów | — |
 | UIA / dostępność | ⬜ | — | pełny provider dla Narratora | plan 8.4 |
 
 ---
@@ -81,23 +83,72 @@ Docelowo **osobny proces** (`rustshell-files.exe`) dla izolacji crashy, ale wsp�
 
 | ID | Moduł | Co daje | API / technologia | Trudność | Prio | RAM | Zależności |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| F1 | **MVP przeglądarki plików** | nawigacja, lista/szczegóły, ikony, otwieranie, zmiana nazwy, usuwanie do kosza, kopiuj/przenieś | `IShellItem`, `IFileOperation`, `SHGetFileInfoW`, `IShellItemImageFactory` | L | P1 | 40–60 MB | — |
-| F2 | **Panel podglądu** | obraz, tekst, hex, metadane | WIC, Direct2D, `IPropertyStore` | M | P2 | +5–10 MB | F1 |
-| F3 | **Host rozszerzeń powłoki** | menu kontekstowe 7-Zip/Git/antywirusa | `IContextMenu`, `IShellExtInit` | M–L | P2 | +5 MB | F1 |
-| F4 | **Drag & drop in/out** | przeciąganie między Eksploratorem a nami | `IDropTarget`, `IDataObject`, `DoDragDrop` | M | P2 | +2 MB | F1 |
-| F5 | **Karty, dual pane, drzewo** | praca na dwóch katalogach | własny model + `IFileOperation` | M | P2 | +5 MB | F1 |
-| F6 | **Cache miniatur** | szybkie siatki zdjęć | `IShellItemImageFactory` + cache LRU na dysku | M | P2 | 10–20 MB | F1 |
-| F7 | **Batch rename / archiwa / właściwości / uprawnienia** | codzienne narzędzia | `IFileOperation`, `zip`, `IPropertyStore`, ACL | M (każde) | P2 | +2–5 MB | F1 |
-| F8 | **Kolejka operacji + undo** | kopiowanie z pauzą, konfliktami, cofaniem | własny scheduler + `IFileOperation` | M–L | P2 | +5 MB | F1 |
+| F0 | **Silnik operacji plikowych** ✅ | kopiowanie, przenoszenie, duplikacja, usuwanie, kosz i rozpakowywanie w całości w Rust — bez `SHFileOperation`/`IFileOperation`, z progresem bajt po bajcie i anulowaniem | `std::fs` + `ReadFile/WriteFile` po 1 MiB, `SetFileTime`, własny recursive walk, własny DEFLATE (tabele dobierane do kodu, hurtowe bloki stored, streaming wyjścia, ZIP64) | M | — | ~0 (bufory 1 MiB, okno 32 KiB) | `src/fsops.rs`, `src/archive.rs`, `src/trash.rs`, benchmark `--bench` |
+| F1 | **MVP przeglądarki plików** ✅ | nawigacja, lista/szczegóły, ikony, otwieranie, zmiana nazwy, kopiuj/wklej, duplikacja, rozpakowanie ZIP, karty, dual pane, drzewo, podgląd, kosz, undo/kolejka, szukanie rekurencyjne | Direct2D + `FindFirstFileExW` na wątku roboczym | L | P1 | 99 MB WS / 109 MB private (zmierzone przed podglądem) | `src/files.rs` |
+| F2 | **Panel podglądu** ✅ | obraz (WIC, wymiary), tekst z zawijaniem, liczba pozycji folderu, metadane; podgląd hex do zrobienia | WIC + Direct2D, `preview.rs` | M | P2 | +5–10 MB | F1 |
+| F3 | **Host rozszerzeń powłoki** ✅ | „Show more options” / Shift+klik: natywne `IContextMenu` (7-Zip, Git, antywirus, Open with) | `IContextMenu`, `IContextMenu::InvokeCommand` | M–L | P2 | +5 MB | F1 |
+| F4 | **Drag & drop out** | przeciąganie z nas do Eksploratora | `IDropTarget`/`IDataObject`, `DoDragDrop` | M | P2 | +2 MB | F1 |
+| F5 | **Karty, dual pane, drzewo** ✅ | wiele kart na panel, dwa niezależne panele, leniwe drzewo katalogów | własny model widoku (`View`/`Pane`) + Direct2D | M | P2 | +5 MB | F1 |
+| F6 | **Cache miniatur** ✅ | miniatury w wierszach i podglądzie, worker WIC, cache w pamięci | WIC + cache LRU w pamięci (limit 600) | M | P2 | 10–20 MB | F1 |
+| F7 | **Batch rename / archiwa / właściwości / uprawnienia** 🟡 | codzienne narzędzia; archiwa: odczyt ZIP/ZIP64 gotowy, zapis do zrobienia | własny kod + `IPropertyStore`, ACL | M (każde) | P2 | +2–5 MB | F1 |
+| F8 | **Kolejka operacji + undo** ✅ | operacje w kolejce, `Ctrl+Z` cofa kosz/kopiowanie/przenoszenie/rozpakowanie/zmianę nazwy/nowy folder | własny scheduler (`VecDeque`) + `UndoOp` | M–L | P2 | +5 MB | F0 |
 | F9 | **Disk usage / duplikaty** | analiza zajętości i hash | walk katalogów, BLAKE3 | M | P3 | 10–20 MB | — |
-| F10 | **OneDrive / placeholdery** | poprawne zachowanie plików w chmurze | atrybuty `FILE_ATTRIBUTE_RECALL_ON_*` | M | P2 | — | F1 |
-| F11 | **UNC / WSL / dyski sieciowe** | `\\server\share`, `\\wsl$` | WNet, `\\?\` long paths | M | P3 | — | F1 |
-| F12 | **Szukanie w folderze** | filtr natychmiastowy | S1 lub `FindFirstFileExW` | S | P2 | — | S1 |
+| F10 | **OneDrive / placeholdery** 🟡 | skrót OneDrive w Quick access, normalne operacje na plikach; obsługa atrybutów recall/hydracji do dopracowania | atrybuty `FILE_ATTRIBUTE_RECALL_ON_*` | M | P2 | — | F1 |
+| F11 | **UNC / WSL / dyski sieciowe** ✅ | `\\server\share`, `\\wsl.localhost`/`\\wsl$` w Quick access, długie ścieżki `\\?\` | Win32 + `\\?\` long paths | M | P3 | — | F1 |
+| F12 | **Szukanie w folderze** ✅ | filtr natychmiastowy po nazwie + rekurencyjne wyszukiwanie w tle (Enter w polu szukania) | własny filtr + worker z anulowaniem | S | — | — | F1 |
+| F13 | **Integracja z Eksploratorem** ✅ | wpisy „Open in RustShell Files” w menu folderów/tła/dysków + domyślny handler folderów | `HKCU\Software\Classes`, `--register`/`--register-default`/`--unregister` | S | P2 | — | F1 |
 
 **Poza zakresem F1 (świadomie):** PDF viewer, edytor tekstu, przeglądarka, terminal — nie piszemy ich od nowa.
 
-### 2.3. Window manager (to, o co pytałeś wcześniej)
+**Decyzje podjęte w F0/F1 (2026-12-13, zaktualizowane po pakiecie funkcji):**
 
+- **Zero `SHFileOperation`.** Kopiowanie, przenoszenie, duplikacja i usuwanie idą przez `fsops.rs`: rekurencyjny walk, bufory 1 MiB, `SetFileTime` na zachowanie znaczników czasu, anulowanie między chunkami. Konflikt nazw rozstrzyga polityka (`KeepBoth` = „ - Copy", `Replace` = nadpisz, `Skip` = pomiń), a nie okno Explorera.
+- **Własny DEFLATE + ZIP64.** `archive.rs` czyta central directory (w tym EOCD64/locator i pola 0x0001), rozpakowuje metody 0 (store) i 8 (deflate) własnym dekoderem Huffmana — bez crate'a `zip`, bez `Shell.Application`. Ścieżki `..`, absolutne i z literą dysku są odrzucane. Bloki `stored` kopiują dane hurtowo z mapy pamięci (z uwzględnieniem bajtów prefetchowanych w akumulatorze bitów), tabele Huffmana mają rozmiar dobrany do najdłuższego kodu, a liczba wątków jest ograniczana do 4, gdy archiwum zdominowane jest przez małe pliki (NTFS/antywirus nie skaluje się wtedy z 16 wątkami).
+- **Kosz jest nasz** (`trash.rs`): `Delete` przenosi do `%LOCALAPPDATA%\RustShell\Trash` i zapisuje oryginalną ścieżkę w `trash-index.tsv`; przywracanie, „restore all” i opróżnianie działają bez powłoki. `Shift+Delete` i usuwanie z kosza pytają wprost o trwałe usunięcie.
+- **Undo i kolejka** (`files.rs`): `VecDeque<Op>` uruchamia kolejne operacje automatycznie po zakończeniu bieżącej; `UndoOp` zbudowany przez silnik pozwala `Ctrl+Z` cofnąć kosz, kopiowanie/duplikację, przenoszenie, rozpakowanie, zmianę nazwy i nowy folder.
+- **Karty, dual pane, drzewo, podgląd** (`files.rs`, `preview.rs`): `State` dereferencjonuje do aktywnej zakładki aktywnego panelu (`View`), więc każda karta/panel ma własną historię, zaznaczenie, sortowanie i wyszukiwanie; miniatury i podgląd obrazów idą przez WIC na wątku roboczym.
+- **Host rozszerzeń powłoki** (`shellmenu.rs`): „Show more options” pokazuje natywne `IContextMenu` (7-Zip, Git, antywirus), a `InvokeCommand` przekazuje wybrany numer polecenia.
+- **Wyszukiwanie rekurencyjne**: filtr literowy działa natychmiast w bieżącym folderze, a `Enter` w polu szukania uruchamia w tle przeszukiwanie drzewa z anulowaniem i limitem 5000 wyników.
+- **Integracja** (`integrate.rs`): `--register` dodaje wpisy w `HKCU\Software\Classes` dla folderów, tła pulpitu i dysków; `--register-default` ustawia też domyślny czasownik folderów; `--unregister` wszystko usuwa.
+- **Schowek zostaje systemowy** (`CF_HDROP`), bo tylko wtedy przeciąganie między nami a Eksploratorem działa w obie strony.
+- **Okno nie kradnie focusu**, gdy w tle jest pełnoekranowa aplikacja, a `--files-on=1` pozwala otworzyć je od razu na drugim monitorze — czyli tam, gdzie nie przeszkadza.
+
+**Wynik benchmarku `--bench` po optymalizacji (165,9 MB / 1509 pozycji, mediana z 3 przebiegów):**
+
+| Operacja | RustShell | Silnik Windows | Wynik |
+| --- | --- | --- | --- |
+| kopiowanie | 886 ms | 5,72 s | **~6,5× szybciej** |
+| przenoszenie (ten sam wolumen) | 1 ms (`rename`) | 402 ms | **~300× szybciej** |
+| usuwanie | 275 ms | 941 ms | **~3,4× szybciej** |
+| rozpakowywanie | 674 ms | 805 ms (`tar.exe`) | **~1,2× szybciej** (wcześniej 0,63–0,89×) |
+| listowanie 1500 pozycji | 2 ms | — | — |
+| duplikacja 96 MB | 78 ms | brak odpowiednika | — |
+
+**Eksploracja, RAM i CPU (pomiar 2026-12-13):**
+
+| Katalog | RustShell (pełny model) | namespace powłoki (`Shell.Application`) | `Get-ChildItem` | goły `read_dir` |
+| --- | --- | --- | --- | --- |
+| 100 wpisów | 0,15 ms | 3,24 ms | 2,43 ms | 0,06 ms |
+| 1 000 | 0,74 ms | 6,3 ms | 19,2 ms | 0,36 ms |
+| 10 000 | 7,7–10 ms | 25,7 ms | 170 ms | 4 ms |
+
+| Proces (10 000 wpisów otwarte) | WS | Private | Wątki | Uchwyty |
+| --- | --- | --- | --- | --- |
+| RustShell (menedżer plików) | 101 MB | 109–135 MB | 19 | ~470 |
+| `explorer.exe` (cała powłoka) | 269 MB | 233 MB | 80 | 3 738 |
+| + SearchHost / StartMenu / ShellHost / TextInputHost | +445 MB | +540 MB | — | — |
+
+CPU bezczynnie: RustShell 0–31 ms / 10 s (0–0,3% rdzenia), `explorer.exe` 16 ms / 10 s. Oba praktycznie zero.
+
+Co dało przyspieszenie:
+
+1. **Kopiowanie** — usunięty `sync_all()` per plik (to był główny koszt przy 1500 małych plikach), `SetFileTime` przez uchwyt, którego już używamy, oraz **równoległe kopiowanie** plików na wątkach (największe pliki startują pierwsze, żeby jeden duży nie został „ogonem").
+2. **Rozpakowywanie** — archiwum jest **mapowane w pamięć** (`CreateFileMapping`), więc wpis to wycinek pamięci, a nie kopia; inflate jest **równoległy**; katalogi docelowe są deduplikowane (1500 plików w jednym folderze nie robi już 1500 × `create_dir_all`); okno wyjściowe 32 KiB zamiast bufora na cały wpis. Później doszły: hurtowe kopiowanie bloków `stored` z prefetchowanego akumulatora (zamiast czytania bit po bicie), tabele Huffmana dobierane do najdłuższego kodu, cache tabel stałych i znaczników czasu, brak nadmiarowej alokacji 256 KiB na mały plik oraz adaptacyjny limit 4 wątków dla archiwów z przewagą małych plików. To odwróciło wynik z 0,63–0,89× na ~1,2× szybszy od `tar.exe`.
+3. **Usuwanie** — bez zmian; wynik poprawił się przez ogólniejszy pomiar.
+
+Wąskie gardło rozpakowywania to teraz głównie tworzenie 1500 małych plików na NTFS (skanowanie antywirusowe), a nie sam DEFLATE — bloki `stored` i duże pliki idą już z prędkością zapisu (~1 GB/s). Dalszy krok: opcjonalny zapis przez `FILE_FLAG_SEQUENTIAL_SCAN`/overlapped I/O oraz szybszy zapis przy użyciu `CreateFileW` bez warstwy `std::fs`.
+
+### 2.3. Window manager (to, o co pytałeś wcześniej)
 | ID | Moduł | Co daje | API / technologia | Trudność | Prio | RAM | Zależności |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | W1 | **Silnik kafelkowania** | master-stack / dwindle / kolumny, per monitor | `SetWinEventHook`, `SetWindowPos`, `DeferWindowPos` | M–L | P1 | 10–20 MB | filtr okien z `taskbar.rs` |

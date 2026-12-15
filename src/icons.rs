@@ -12,14 +12,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
 /// Pixel size requested when extracting an icon from an executable image.
 const ICON_PIXELS: i32 = 32;
+
+/// Resource id of the icon embedded into `rustshell.exe` by `build.rs`.
+const APP_ICON_RESOURCE: usize = 1;
 
 thread_local! {
     static CACHE: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new());
@@ -46,6 +50,11 @@ pub unsafe fn for_window(hwnd: HWND, key: &str) -> Option<HICON> {
 
 /// Icon of a file only, used for pinned apps that have no window yet.
 pub unsafe fn for_file(key: &str) -> Option<HICON> {
+    if crate::pins::is_own_executable(key) {
+        // Read the embedded resource directly instead of the shell's file icon
+        // cache, which can still hold the old generic icon after a rebuild.
+        return app_icon(false);
+    }
     if let Some(icon) = CACHE.with(|cache| cache.borrow().get(key).copied()) {
         return Some(icon);
     }
@@ -58,6 +67,36 @@ pub unsafe fn for_file(key: &str) -> Option<HICON> {
 /// button is never blank (packaged apps often hide their executable icon).
 pub unsafe fn for_pinned(key: &str) -> Option<HICON> {
     for_file(key).or_else(generic_icon)
+}
+
+/// This executable's own icon at the system big or small size, loaded from the
+/// resource embedded by `build.rs` (`assets/rustshell.ico`). Falls back to the
+/// shell icon of the running image and finally the generic application icon.
+pub unsafe fn app_icon(small: bool) -> Option<HICON> {
+    if let Ok(module) = GetModuleHandleW(None) {
+        let (cx, cy) = if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        };
+        if let Ok(handle) = LoadImageW(
+            Some(HINSTANCE(module.0)),
+            PCWSTR(APP_ICON_RESOURCE as *const u16),
+            IMAGE_ICON,
+            cx.max(16),
+            cy.max(16),
+            LR_DEFAULTCOLOR,
+        ) && !handle.0.is_null()
+        {
+            return Some(HICON(handle.0));
+        }
+    }
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(icon) = file_icon(&executable.to_string_lossy())
+    {
+        return Some(icon);
+    }
+    generic_icon()
 }
 
 #[cfg(test)]

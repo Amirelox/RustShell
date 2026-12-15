@@ -90,6 +90,7 @@ How the fade works: when a flyout becomes visible, `fade_in` switches the window
 - Window buttons are **grouped by executable path** (`ApplicationFrameWindow` stays ungrouped) and show a count badge.
 - Click behaviour: an active single window minimizes/restores; an active group cycles through its windows; an inactive group restores its last active window (`SwitchToThisWindow`).
 - Icons come from `WM_GETICON`, then the window class, then the executable icon (all cached per key), and are drawn through a GDI-compatible Direct2D target.
+- `rustshell.exe` embeds its application icon and version resource (`assets/rustshell.ico`, compiled by `build.rs`; regenerate with `python tools/make-icon.py`). The bar ships with a built-in **RustShell Files** pin pointing at the shell itself: clicking it opens the file manager in-process, and the open window appears as its own taskbar button with the app icon.
 - Stable button order, hover highlight, DPI and display-change handling; the bar height follows the **monitor's** DPI, not the window's (which is still on the primary monitor during creation).
 - Event-driven updates through `SetWinEventHook` (foreground, create, destroy, show, hide, title change, move-end) with a coalesced refresh; the 1 Hz timer only repaints when the clock minute changes.
 - Right-clicking a button ends with **End task**: every window of the group gets `WM_CLOSE`, and anything still alive 900 ms later is terminated (the UWP host is skipped — killing it would take every packaged window down).

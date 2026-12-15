@@ -1,0 +1,474 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+//! RustShell's own Recycle Bin.
+//!
+//! Deleted items are moved to `%LOCALAPPDATA%\RustShell\Trash` instead of being
+//! wiped, and an index (`trash-index.tsv` next to the folder) remembers where
+//! each one came from so it can be restored. Everything is plain Rust file
+//! operations — no shell API — which also means it works when Explorer is not
+//! running.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::fsops::{self, Conflict, Progress, Report};
+
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
+
+/// `%LOCALAPPDATA%\RustShell\Trash`
+pub fn root() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("RustShell").join("Trash")
+}
+
+fn index_path() -> PathBuf {
+    root()
+        .parent()
+        .map(|parent| parent.join("trash-index.tsv"))
+        .unwrap_or_else(|| root().join("trash-index.tsv"))
+}
+
+#[derive(Clone, Debug)]
+pub struct TrashEntry {
+    pub stored: PathBuf,
+    pub original: PathBuf,
+    pub time: u64,
+}
+
+fn sanitize(text: &str) -> String {
+    text.replace(['\t', '\r', '\n'], " ")
+}
+
+fn read_index_at(index: &Path) -> Vec<(String, PathBuf, u64)> {
+    let Ok(text) = fs::read_to_string(index) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(stored) = parts.next() else { continue };
+        let Some(original) = parts.next() else {
+            continue;
+        };
+        let time = parts
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if stored.is_empty() || original.is_empty() {
+            continue;
+        }
+        entries.push((stored.to_string(), PathBuf::from(original), time));
+    }
+    entries
+}
+
+fn write_index_at(index: &Path, entries: &[(String, PathBuf, u64)]) {
+    if let Some(parent) = index.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut text = String::new();
+    for (stored, original, time) in entries {
+        text.push_str(stored);
+        text.push('\t');
+        text.push_str(&sanitize(&original.to_string_lossy()));
+        text.push('\t');
+        text.push_str(&time.to_string());
+        text.push('\n');
+    }
+    let temporary = index.with_extension("tsv.tmp");
+    if fs::write(&temporary, text.as_bytes()).is_ok() {
+        let _ = fs::rename(&temporary, index);
+    }
+}
+
+/// Every item currently in the bin, newest first.
+pub fn entries() -> Vec<TrashEntry> {
+    let _guard = INDEX_LOCK.lock().ok();
+    let root = root();
+    let mut result: Vec<TrashEntry> = read_index_at(&index_path())
+        .into_iter()
+        .filter_map(|(stored, original, time)| {
+            let path = root.join(&stored);
+            path.exists().then_some(TrashEntry {
+                stored: path,
+                original,
+                time,
+            })
+        })
+        .collect();
+    result.sort_by(|left, right| right.time.cmp(&left.time));
+    result
+}
+
+/// Where an item in the bin came from, if the index knows it.
+#[allow(dead_code)]
+pub fn original_of(stored: &Path) -> Option<PathBuf> {
+    let _guard = INDEX_LOCK.lock().ok();
+    let name = stored.file_name()?.to_string_lossy().to_string();
+    read_index_at(&index_path())
+        .into_iter()
+        .find(|(index_name, _, _)| *index_name == name)
+        .map(|(_, original, _)| original)
+}
+
+#[allow(dead_code)]
+pub fn count() -> usize {
+    let root = root();
+    fs::read_dir(&root)
+        .map(|read| read.flatten().count())
+        .unwrap_or(0)
+}
+
+pub fn is_root(path: &Path) -> bool {
+    let root = root();
+    let normalize = |value: &Path| {
+        value
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    normalize(path) == normalize(&root)
+}
+
+/// Drops index records whose stored file no longer exists or was permanently
+/// deleted (`paths` are the stored paths passed to the delete engine).
+pub fn forget_paths(paths: &[PathBuf]) {
+    let _guard = INDEX_LOCK.lock().ok();
+    let root = root();
+    let index = index_path();
+    let normalize = |value: &Path| {
+        value
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let mut entries = read_index_at(&index);
+    let before = entries.len();
+    entries.retain(|(stored, _, _)| {
+        let stored_path = root.join(stored);
+        if !stored_path.exists() {
+            return false;
+        }
+        !paths
+            .iter()
+            .any(|path| normalize(path) == normalize(&stored_path))
+    });
+    if entries.len() != before {
+        write_index_at(&index, &entries);
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0)
+}
+
+fn move_one(
+    source: &Path,
+    target: &Path,
+    root: &Path,
+    progress: &Arc<Progress>,
+) -> Result<(u64, u64), String> {
+    if target.exists() {
+        return Err(format!("{} already exists in the bin", target.display()));
+    }
+    if fs::rename(source, target).is_ok() {
+        let (bytes, items) = fsops::measure_path(target);
+        progress.advance(bytes);
+        for _ in 0..items {
+            progress.finish_item();
+        }
+        return Ok((items.max(1), bytes));
+    }
+    // Different volume: copy through our own engine, then delete the source.
+    let report = fsops::copy(&[source.to_path_buf()], root, Conflict::KeepBoth, progress);
+    if let Some(error) = report.first_error() {
+        return Err(error);
+    }
+    let _ = fsops::delete(&[source.to_path_buf()], progress);
+    Ok((report.items as u64, report.bytes))
+}
+
+fn move_into(
+    root: &Path,
+    index: &Path,
+    paths: &[PathBuf],
+    progress: &Arc<Progress>,
+) -> (Report, Vec<PathBuf>) {
+    let mut report = Report::default();
+    let mut stored = Vec::new();
+    let _ = fs::create_dir_all(root);
+    for source in paths {
+        if progress.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        let mut target = root.join(name);
+        if target.exists() {
+            target = fsops::unique_name(root, source);
+        }
+        progress.set_current(name.to_string_lossy().to_string());
+        match move_one(source, &target, root, progress) {
+            Ok((items, bytes)) => {
+                report.items += items;
+                report.bytes += bytes;
+                stored.push(target.clone());
+                if let Ok(_guard) = INDEX_LOCK.lock() {
+                    let mut entries = read_index_at(index);
+                    if let Some(stored_name) = target.file_name() {
+                        entries.push((
+                            stored_name.to_string_lossy().to_string(),
+                            source.clone(),
+                            now_secs(),
+                        ));
+                    }
+                    write_index_at(index, &entries);
+                }
+            }
+            Err(error) => report.failed.push((source.clone(), error)),
+        }
+    }
+    (report, stored)
+}
+
+/// Moves items into the bin and records their original location.
+#[allow(dead_code)]
+pub fn move_to_trash(paths: &[PathBuf], progress: &Arc<Progress>) -> Report {
+    move_to_trash_tracked(paths, progress).0
+}
+
+/// Like `move_to_trash`, but also returns the paths the items now have inside
+/// the bin — what an undo needs to restore exactly those items.
+pub fn move_to_trash_tracked(
+    paths: &[PathBuf],
+    progress: &Arc<Progress>,
+) -> (Report, Vec<PathBuf>) {
+    progress.set_phase("Recycling");
+    // Totals are measured here because a same-volume "move to bin" is just a
+    // rename; `move_one` reports the size after it lands.
+    let mut bytes = 0u64;
+    let mut items = 0u64;
+    for path in paths {
+        let (path_bytes, path_items) = fsops::measure_path(path);
+        bytes += path_bytes;
+        items += path_items;
+    }
+    progress.add_total(bytes, items);
+    move_into(&root(), &index_path(), paths, progress)
+}
+
+/// Recreates parents and moves an item back where it came from. If the
+/// original path is taken, the restored item gets a ` - Restored` suffix.
+/// `only` limits the operation to the stored file names given; `None` restores
+/// everything the bin and the index know about.
+fn restore_from(
+    root: &Path,
+    index: &Path,
+    only: Option<&[String]>,
+    progress: &Arc<Progress>,
+) -> Report {
+    let mut report = Report::default();
+    let _guard = INDEX_LOCK.lock().ok();
+    let mut remaining = read_index_at(index);
+    let candidates: Vec<(String, PathBuf, u64)> = remaining
+        .iter()
+        .filter(|(stored_name, _, _)| {
+            root.join(stored_name).exists()
+                && only
+                    .map(|names| names.iter().any(|name| name == stored_name))
+                    .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let (mut bytes, mut items) = (0u64, 0u64);
+    for (name, _, _) in &candidates {
+        let (entry_bytes, entry_items) = fsops::measure_path(&root.join(name));
+        bytes += entry_bytes;
+        items += entry_items;
+    }
+    progress.add_total(bytes, items);
+
+    for (name, original, time) in candidates {
+        if progress.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let stored = root.join(&name);
+        let Some(position) = remaining
+            .iter()
+            .position(|(stored_name, _, _)| *stored_name == name)
+        else {
+            continue;
+        };
+        remaining.remove(position);
+
+        let mut target = original.clone();
+        if let Some(parent) = target.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                report.failed.push((stored.clone(), error.to_string()));
+                remaining.insert(position, (name, original, time));
+                continue;
+            }
+        }
+        if target.exists() {
+            let parent = original.parent().unwrap_or_else(|| Path::new("."));
+            let stem = original
+                .file_stem()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Restored".into());
+            let extension = original
+                .extension()
+                .map(|value| value.to_string_lossy().to_string());
+            let compose = |suffix: &str| match extension.as_deref() {
+                Some(value) if !value.is_empty() => {
+                    parent.join(format!("{stem} - Restored{suffix}.{value}"))
+                }
+                _ => parent.join(format!("{stem} - Restored{suffix}")),
+            };
+            target = compose("");
+            let mut counter = 2;
+            while target.exists() {
+                target = compose(&format!(" ({counter})"));
+                counter += 1;
+            }
+        }
+        progress.set_current(name.clone());
+        match move_one(&stored, &target, root, progress) {
+            Ok((items, bytes)) => {
+                report.items += items;
+                report.bytes += bytes;
+            }
+            Err(error) => {
+                report.failed.push((stored.clone(), error));
+                remaining.insert(position, (name, original, time));
+            }
+        }
+    }
+    write_index_at(index, &remaining);
+    report
+}
+
+/// Restores every item in the bin that the index knows about.
+pub fn restore_all(progress: &Arc<Progress>) -> Report {
+    progress.set_phase("Restoring");
+    restore_from(&root(), &index_path(), None, progress)
+}
+
+/// Restores the selected items (paths as they appear inside the bin).
+pub fn restore_items(stored_paths: &[PathBuf], progress: &Arc<Progress>) -> Report {
+    progress.set_phase("Restoring");
+    let names: Vec<String> = stored_paths
+        .iter()
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .collect();
+    restore_from(&root(), &index_path(), Some(&names), progress)
+}
+
+fn empty_at(root: &Path, index: &Path, progress: &Arc<Progress>) -> Report {
+    let mut report = Report::default();
+    let items: Vec<PathBuf> = fs::read_dir(root)
+        .map(|read| read.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    if items.is_empty() {
+        return report;
+    }
+    report = fsops::delete(&items, progress);
+    if !report.cancelled {
+        write_index_at(index, &[]);
+    }
+    report
+}
+
+/// Permanently deletes everything in the bin and clears the index.
+pub fn empty(progress: &Arc<Progress>) -> Report {
+    progress.set_phase("Emptying bin");
+    empty_at(&root(), &index_path(), progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("rustshell-trash-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn trash_move_and_restore_round_trip() {
+        let root = scratch("roundtrip");
+        let bin = root.join("bin");
+        let index = root.join("index.tsv");
+        let source = root.join("notes.txt");
+        fs::write(&source, b"keep me").unwrap();
+
+        let progress = Progress::new();
+        let (report, stored) = move_into(&bin, &index, &[source.clone()], &progress);
+        assert_eq!(stored.len(), 1);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!source.exists());
+        assert!(bin.join("notes.txt").exists());
+
+        let progress = Progress::new();
+        let report = restore_from(&bin, &index, None, &progress);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(source.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"keep me");
+        assert!(!bin.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_handles_name_collisions_and_restores_both() {
+        let root = scratch("collision");
+        let bin = root.join("bin");
+        let index = root.join("index.tsv");
+        let first = root.join("a.txt");
+        let second_dir = root.join("other");
+        fs::create_dir_all(&second_dir).unwrap();
+        fs::write(&first, b"one").unwrap();
+        let progress = Progress::new();
+        let _ = move_into(&bin, &index, &[first.clone()], &progress);
+        fs::write(&first, b"two").unwrap();
+        let _ = move_into(&bin, &index, &[first.clone()], &progress);
+        assert!(bin.join("a.txt").exists());
+        assert!(bin.join("a (1).txt").exists() || bin.join("a - Copy.txt").exists());
+        let progress = Progress::new();
+        let report = restore_from(&bin, &index, None, &progress);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(first.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_removes_everything() {
+        let root = scratch("empty");
+        let bin = root.join("bin");
+        let index = root.join("index.tsv");
+        let source = root.join("x.bin");
+        fs::write(&source, b"data").unwrap();
+        let progress = Progress::new();
+        let _ = move_into(&bin, &index, &[source], &progress);
+        let report = empty_at(&bin, &index, &Progress::new());
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

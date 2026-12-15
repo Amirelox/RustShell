@@ -70,6 +70,16 @@ struct DesktopContext {
     items: Vec<HWND>,
 }
 
+fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if length > 0 {
+        String::from_utf16_lossy(&buffer[..length as usize])
+    } else {
+        String::new()
+    }
+}
+
 unsafe extern "system" fn collect_desktop_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let context = &mut *(lparam.0 as *mut DesktopContext);
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -82,7 +92,7 @@ unsafe extern "system" fn collect_desktop_window(hwnd: HWND, lparam: LPARAM) -> 
     }
     let mut process_id = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-    if process_id == context.process_id {
+    if process_id == context.process_id && window_class(hwnd) != "RustShellFiles" {
         return BOOL(1);
     }
     if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != context.monitor {
@@ -2153,7 +2163,11 @@ impl Taskbar {
         actions.push(GroupAction::CloseAll);
 
         let pin_key = group.key.clone();
-        let pin_name = crate::names::app_name(&pin_key);
+        let pin_name = if crate::pins::is_own_executable(&pin_key) {
+            "RustShell Files".to_string()
+        } else {
+            crate::names::app_name(&pin_key)
+        };
         let pin_icon = group
             .windows
             .get(group.display_index(foreground))
@@ -2322,9 +2336,11 @@ impl Taskbar {
             bottom: bar.bottom,
         };
         let dpi = unsafe { crate::gfx::dpi_at(cursor).max(96.0) as u32 };
-        // Windows 11 shows exactly these two entries on an empty taskbar area.
+        // Windows 11 shows Task Manager and taskbar settings here; the file
+        // manager is RustShell's own app, so it sits between them.
         let items = vec![
             crate::menu::Item::new("Task Manager"),
+            crate::menu::Item::new("File manager"),
             crate::menu::Item::new("Taskbar settings"),
             crate::menu::Item::new("Refresh buttons").with_separator(),
             crate::menu::Item::new("Exit RustShell"),
@@ -2342,6 +2358,9 @@ impl Taskbar {
                     );
                 }
                 1 => {
+                    let _ = crate::files::open(None);
+                }
+                2 => {
                     ShellExecuteW(
                         None,
                         w!("open"),
@@ -2351,8 +2370,8 @@ impl Taskbar {
                         SW_SHOWNORMAL,
                     );
                 }
-                2 => refresh_bars(),
-                3 => close_all_bars(),
+                3 => refresh_bars(),
+                4 => close_all_bars(),
                 _ => {}
             }
         });
@@ -2370,7 +2389,13 @@ impl Taskbar {
             // A pinned app with no window: launch it, like Windows does.
             if let Some(target) = group.launch.clone() {
                 if target.to_lowercase().ends_with(".exe") {
-                    launch(&target);
+                    if crate::pins::is_own_executable(&target) {
+                        // Never spawn a second rustshell.exe (that would be a
+                        // second taskbar): the shell's own app is the file manager.
+                        let _ = crate::files::open(None);
+                    } else {
+                        launch(&target);
+                    }
                 }
             }
             return;
@@ -2387,6 +2412,7 @@ impl Taskbar {
                 }
                 activate_window(next);
             }
+            refresh_bars();
             return;
         }
 
@@ -2398,6 +2424,7 @@ impl Taskbar {
             group.last_active = target;
         }
         activate_window(target);
+        refresh_bars();
     }
 
     /// Starts the hover timer for window previews.
@@ -2475,6 +2502,10 @@ impl Taskbar {
         if !key.to_lowercase().ends_with(".exe") {
             // Packaged apps have no launchable path here; fall back to activation.
             self.activate_group(index);
+            return;
+        }
+        if crate::pins::is_own_executable(&key) {
+            let _ = crate::files::open(None);
             return;
         }
         let wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
@@ -3057,9 +3088,20 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
+    let class = window_class(hwnd);
+    if matches!(
+        class.as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+    ) {
+        return BOOL(1);
+    }
+
     let mut process_id = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-    if process_id == context.process_id {
+    // The shell skips its own process so bars and flyouts never become buttons.
+    // RustShell Files is a real application window that happens to live in the
+    // shell process, so let it through like any other app.
+    if process_id == context.process_id && class != "RustShellFiles" {
         return BOOL(1);
     }
 
@@ -3085,18 +3127,6 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         && cloaked != 0
     {
         return BOOL(1);
-    }
-
-    let mut class_buffer = [0u16; 256];
-    let class_len = GetClassNameW(hwnd, &mut class_buffer);
-    if class_len > 0 {
-        let class = String::from_utf16_lossy(&class_buffer[..class_len as usize]);
-        if matches!(
-            class.as_str(),
-            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-        ) {
-            return BOOL(1);
-        }
     }
 
     let mut title_buffer = [0u16; 512];
@@ -3225,6 +3255,9 @@ unsafe fn run_group_action(action: GroupAction, targets: &[HWND]) {
         }
         GroupAction::EndTask => end_task(targets),
     }
+    // Own-process windows (RustShell Files) generate no WinEvents for the hook
+    // (`WINEVENT_SKIPOWNPROCESS`), so update the bar buttons explicitly.
+    refresh_bars();
 }
 
 /// "End task": ask every window to close, then kill whatever is still there.

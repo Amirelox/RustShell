@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod archive;
 mod audio;
+mod bench;
 mod calendar;
 mod desktops;
+mod files;
+mod fsops;
 mod gfx;
 mod icons;
 mod input;
+mod integrate;
 mod jumplist;
 mod keyboard;
 mod launcher;
@@ -17,16 +22,19 @@ mod osd;
 mod overflow;
 mod peek;
 mod pins;
+mod preview;
 mod previews;
 mod progress;
 mod quicksettings;
 mod settings;
+mod shellmenu;
 mod taskbar;
 mod taskview;
 mod theme;
 mod tokens;
 mod tooltip;
 mod trace;
+mod trash;
 mod tray;
 mod wallpaper;
 
@@ -71,6 +79,11 @@ unsafe extern "system" fn host_wndproc(
 
 fn main() -> windows::core::Result<()> {
     let mut config = taskbar::Config::from_args();
+    let mut files_request: Option<Option<String>> = None;
+    let mut files_only = false;
+    let mut unzip_request: Option<String> = None;
+    let mut register_mode: Option<bool> = None;
+    let mut unregister_mode = false;
     for argument in std::env::args().skip(1) {
         if let Some(value) = argument.strip_prefix("--theme=") {
             match value {
@@ -80,10 +93,94 @@ fn main() -> windows::core::Result<()> {
                 _ => {}
             }
         }
+        if argument == "--files" || argument == "--files-only" {
+            files_request = Some(None);
+            files_only |= argument == "--files-only";
+        } else if let Some(value) = argument.strip_prefix("--files=") {
+            files_request = Some(Some(clean_path_argument(value)));
+        } else if let Some(value) = argument.strip_prefix("--files-only=") {
+            files_request = Some(Some(clean_path_argument(value)));
+            files_only = true;
+        } else if let Some(value) = argument.strip_prefix("--files-on=") {
+            files::set_monitor(value);
+        } else if let Some(value) = argument.strip_prefix("--unzip=") {
+            unzip_request = Some(value.to_string());
+        } else if argument == "--register" {
+            register_mode = Some(false);
+        } else if argument == "--register-default" {
+            register_mode = Some(true);
+        } else if argument == "--unregister" {
+            unregister_mode = true;
+        }
     }
     trace::init();
     theme::refresh_flyout();
     settings::reload();
+
+    if register_mode.is_some() || unregister_mode {
+        let result = if let Some(make_default) = register_mode {
+            integrate::register(make_default)
+        } else {
+            integrate::unregister()
+        };
+        match result {
+            Ok(()) => {
+                let text = if unregister_mode {
+                    "RustShell: Explorer integration removed"
+                } else if register_mode == Some(true) {
+                    "RustShell: registered as folder handler"
+                } else {
+                    "RustShell: registered in folder context menus"
+                };
+                println!("{text}");
+                trace::line(text);
+            }
+            Err(error) => {
+                eprintln!("RustShell: integration failed: {error}");
+                trace::line(&format!("integration failed: {error}"));
+            }
+        }
+        return Ok(());
+    }
+
+    if files_only {
+        return run_files_only(files_request.flatten());
+    }
+
+    if std::env::args().any(|argument| argument == "--bench") {
+        return bench::run();
+    }
+
+    // `--list=<folder>` times our directory enumeration five times and prints
+    // the median — the exploration number without opening a window.
+    if let Some(path) = std::env::args()
+        .skip(1)
+        .find_map(|argument| argument.strip_prefix("--list=").map(str::to_string))
+    {
+        let folder = std::path::PathBuf::from(path);
+        let mut samples = Vec::new();
+        let mut count = 0;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            count = files::bench_list_directory(&folder);
+            samples.push(started.elapsed().as_secs_f64());
+        }
+        samples.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        let median = samples[samples.len() / 2];
+        println!(
+            "list: {count} entries in {:.3} ms ({:.0}/s)  {}",
+            median * 1000.0,
+            count as f64 / median,
+            folder.display()
+        );
+        return Ok(());
+    }
+
+    // `--unzip=archive.zip` extracts with the built-in reader and exits; it is
+    // how the DEFLATE path is exercised without opening the UI.
+    if let Some(archive) = unzip_request {
+        return run_unzip(&archive);
+    }
 
     // `--restore-taskbar` is the escape hatch: it shows Explorer's bar again
     // and exits, so a crash in replace mode never locks the user out.
@@ -220,6 +317,11 @@ fn main() -> windows::core::Result<()> {
         {
             taskbar::preview_demo();
         }
+        if let Some(path) = &files_request {
+            if let Err(error) = files::open(path.as_deref()) {
+                trace::line(&format!("files: cannot open: {error}"));
+            }
+        }
         if taskbar::Config::from_args().replace_native {
             taskbar::hide_native_taskbars();
         }
@@ -239,5 +341,75 @@ fn main() -> windows::core::Result<()> {
         CoUninitialize();
     }
 
+    Ok(())
+}
+
+fn clean_path_argument(value: &str) -> String {
+    let trimmed = value.trim().trim_matches('"');
+    integrate::accepts_existing_directory(trimmed).unwrap_or_else(|| trimmed.to_string())
+}
+
+/// `--files-only` runs the file manager without the taskbar. That keeps it
+/// usable next to a shell that is already running (and is how it is tested
+/// without touching the user's bars).
+fn run_files_only(path: Option<String>) -> windows::core::Result<()> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        files::open(path.as_deref())?;
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+/// Extracts `archive` next to itself with the built-in ZIP reader and prints a
+/// one-line report. Used to exercise DEFLATE without opening the window.
+fn run_unzip(archive: &str) -> windows::core::Result<()> {
+    let path = std::path::PathBuf::from(archive);
+    let stem = path
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".to_string());
+    let destination = path
+        .parent()
+        .map(|parent| parent.join(&stem))
+        .unwrap_or_else(|| std::path::PathBuf::from(&stem));
+    match archive::Archive::open(&path) {
+        Ok(reader) => {
+            let progress = fsops::Progress::new();
+            progress.add_total(reader.total_bytes(), reader.entries.len() as u64);
+            println!(
+                "unzip: {} entries from {}",
+                reader.entries.len(),
+                path.display()
+            );
+            let started = std::time::Instant::now();
+            match reader.extract(&destination, &progress) {
+                Ok(bytes) => {
+                    let elapsed = started.elapsed().as_millis();
+                    println!(
+                        "unzip: {} bytes -> {} in {} ms",
+                        bytes,
+                        destination.display(),
+                        elapsed
+                    );
+                    trace::line(&format!(
+                        "unzip: {} entries, {} bytes in {} ms ({})",
+                        reader.entries.len(),
+                        bytes,
+                        elapsed,
+                        destination.display()
+                    ));
+                }
+                Err(error) => println!("unzip extract failed: {error} ({error:?})"),
+            }
+        }
+        Err(error) => println!("unzip open failed: {error} ({error:?})"),
+    }
     Ok(())
 }
