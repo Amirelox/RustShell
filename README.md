@@ -13,9 +13,9 @@
 
 <br>
 
-<a href="docs/media/demo.gif"><img src="docs/media/demo.gif" width="502" alt="RustShell in action: Start menu, All apps, Categories, window previews and the task-button menu"></a>
+<a href="docs/media/motion.gif"><img src="docs/media/motion.gif" width="880" alt="RustShell motion reel — the four-square mark assembles, the wordmark rises, then the real taskbar, Start menu, previews, Quick Settings and notifications move across six scenes"></a>
 
-<sub><b>Recorded live from the running shell</b> — Start menu fade-in, All apps, Categories, window previews and the task-button menu.</sub>
+<sub><b>Motion reel</b> — a designed motion piece for RustShell: the four-square mark, typography and the real UI, set in motion and rendered from code.</sub>
 
 </div>
 
@@ -67,9 +67,34 @@ RustShell replaces the Windows 11 taskbar with one process written from scratch.
   </tr>
 </table>
 
-Every image above, including the GIF at the top, is generated from the live shell by [`tools/make-media.py`](tools/make-media.py) — window rectangles are grabbed with `BitBlt` while the real UI is driven with synthetic input, then composed onto clean cards so nothing of the desktop wallpaper leaks in.
+Every image above is taken from the live shell by [`tools/make-media.py`](tools/make-media.py) — window rectangles are grabbed with `BitBlt` while the real UI is driven with synthetic input, then composed onto clean cards so nothing of the desktop wallpaper leaks in.
+
+### Live walkthrough
+
+<a href="docs/media/demo.gif"><img src="docs/media/demo.gif" width="502" alt="Recorded walkthrough of the running shell: Start menu fade-in, All apps, Categories, window previews and the task-button menu"></a>
+
+A raw recording of the running shell — the pointer clicks through Start (fade-in, All apps, Categories), the window previews and the task-button menu while every frame is grabbed from the live windows. Nothing is staged; the design work is in the motion reel at the top.
 
 ## Motion design
+
+*Motion design* — the craft of setting graphic design, typography and interface in motion to communicate and direct attention — lives in RustShell on two levels: a **motion language** the shell implements at runtime, and a **motion reel** that presents the product through movement instead of a screen recording.
+
+### The reel
+
+The 16-second reel at the top of this README is designed and rendered entirely in code by [`tools/make-motion.py`](tools/make-motion.py) — no video editor, just Pillow, the reel's own easing curves and the screenshots from `docs/media/`.
+
+| Chapter | What moves |
+| --- | --- |
+| Intro | the four-square mark flies together square by square, springs into place and sends two accent rings across the canvas; the wordmark rises letter by letter; the accent rule draws out and the tagline follows |
+| 01 — Taskbar | two magnified slices of the real bar float in on soft shadows: first the app buttons, then the tray and clock. A hover pill glides from Notepad to Brave while the app icons stay on top of the highlight and a pointer dot follows |
+| 02 — Start menu | the Start panel rises out of the docked bar; the pointer clicks *All apps* and *Categories*, and each view slides in as the previous one fades away early |
+| 03 — Windows | preview cards and the task menu enter from opposite sides; the pointer clicks the × on a preview card, then glides down to *End task* |
+| 04 — Control | the notification panel and Quick Settings settle side by side, staggered, as the chapter dashes advance |
+| Outro | the mark reassembles, the wordmark, tagline and repository link appear, everything fades back to the empty canvas — the exact first frame, so the loop has no seam |
+
+The rules the reel follows are the shell's own design tokens: the `#0E0E10` canvas and `#D0000C` accent sampled from the running taskbar, Segoe UI for display and body, Cascadia Mono for tracked labels, cubic ease-out entrances of 240–660 ms, a spring on scale only (`ease-out-back`), 60–75 ms stagger per line, 400 ms exits that drift 20 px while fading — and red reserved for the mark, the accent rule, the active chapter dash and the hover indicator. It renders at 2× (2560×1440) and downsamples with Lanczos for clean edges; the GIF is quantised to a hybrid 256-colour palette (half MEDIANCUT for the dark gradients and text antialiasing, half MAXCOVERAGE for the icon colours, no dithering so frame deltas stay compressible) — 1280×720, 25 fps, ~4 MB.
+
+### In the shell
 
 The interface moves the way Windows 11 does, and never at the cost of input latency.
 
@@ -80,7 +105,7 @@ The interface moves the way Windows 11 does, and never at the cost of input late
 | Window previews, notification center, Task View | Appear immediately — they follow a 300 ms hover or a click and must not feel delayed | `src/previews.rs`, `src/notify.rs`, `src/taskview.rs` |
 | Reduced motion | Honours *Settings → Accessibility → Visual effects → Animation effects* (`SPI_GETCLIENTAREAANIMATION`); with animations off, flyouts appear at full opacity at once | `src/anim.rs` |
 
-How the fade works: when a flyout becomes visible, `fade_in` switches the window to `WS_EX_LAYERED` and a 16 ms timer steps its alpha from 0 to 255 over eight frames with `SetLayeredWindowAttributes`. The blending is done by DWM, not by us, so the whole animation costs the UI thread eight timer ticks and no per-pixel work. The demo GIF above is recorded from the running shell and shows this fade on the Start menu — the bar itself reacts without any animation.
+How the fade works: when a flyout becomes visible, `fade_in` switches the window to `WS_EX_LAYERED` and a 16 ms timer steps its alpha from 0 to 255 over eight frames with `SetLayeredWindowAttributes`. The blending is done by DWM, not by us, so the whole animation costs the UI thread eight timer ticks and no per-pixel work. The [live walkthrough](docs/media/demo.gif) in the screenshots section is a raw recording of that fade on the Start menu; the reel at the top stages the same timing as a designed piece.
 
 ## Features
 
@@ -405,18 +430,31 @@ The pure parts of every module are unit-tested: date math, layout geometry, hit 
 
 ### Generating the media in this README
 
-The screenshots and the GIF are not hand-made. `tools/make-media.py` drives the running shell with synthetic mouse and keyboard input, reads the app-button positions from the hover traces in `%TEMP%\rustshell.log`, grabs each window's live rectangle with `BitBlt` (`tools/fastgrab.py`) and composes the cards:
+Nothing in `docs/media/` is hand-made.
+
+**Screenshots and the live walkthrough** — `tools/make-media.py` drives the running shell with synthetic mouse and keyboard input, reads the app-button positions from the hover traces in `%TEMP%\rustshell.log`, grabs each window's live rectangle with `BitBlt` (`tools/fastgrab.py`) and composes the cards:
 
 ```powershell
 # shell running on the 1920x1080 primary monitor, started with:
 #   $env:RUSTSHELL_TRACE='1'; rustshell.exe --replace --notify-demo
 pip install pillow
-python tools\make-media.py                 # stills + gif (default)
+python tools\make-media.py                 # stills + walkthrough GIF (default)
 python tools\make-media.py stills          # screenshots into docs\media\
 python tools\make-media.py gif             # docs\media\demo.gif
 ```
 
-The GIF recorder waits for a clear wallpaper behind the bar, snapshots frames on a fixed clock, drops duplicate frames and quantises to a shared 128-colour palette so it stays under 1 MB.
+The walkthrough recorder waits for a clear wallpaper behind the bar, snapshots frames on a fixed clock, drops duplicate frames and quantises to a shared 128-colour palette so it stays under 1 MB.
+
+**The motion reel** — `tools/make-motion.py` needs no running shell: it composes the screenshots above with vector shapes and typography and renders `docs/media/motion.gif`:
+
+```powershell
+pip install pillow numpy
+python tools\make-motion.py                # render + encode docs\media\motion.gif (~50 s)
+python tools\make-motion.py preview 1.9 4.4 7.0   # contact sheet of chosen moments
+python tools\make-motion.py encode         # re-encode existing frames
+```
+
+Storyboard, easing curves, palette and encoding notes live in the module docstring at the top of the file.
 
 ### Helper scripts
 
@@ -432,7 +470,8 @@ The GIF recorder waits for a clear wallpaper behind the bar, snapshots frames on
 | `tools\shot.ps1`, `tools\capture-window.ps1` | DPI-aware region screenshot; `PrintWindow` capture that works while the window is behind a game |
 | `tools\click.ps1`, `tools\drag.ps1`, `tools\post-click.ps1` | synthetic clicks and drags, including clicks posted to the file manager without stealing focus |
 | `tools\dump-windows.ps1`, `tools\show-state.ps1` | window inventory and shell state dumps |
-| `tools\fastgrab.py`, `tools\make-media.py` | README media pipeline |
+| `tools\make-media.py`, `tools\fastgrab.py` | live-shell screenshots and the walkthrough GIF |
+| `tools\make-motion.py` | renders the motion reel (`docs\media\motion.gif`) from code |
 
 ### Trace log
 

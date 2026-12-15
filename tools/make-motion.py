@@ -6,7 +6,7 @@ same ingredients the shell is drawn with: the measured Windows 11 palette
 typography, the four-square Start mark as an animated shape, and real product
 screenshots from `docs/media/` used as floating cards.
 
-Storyboard (16.5 s, 1280x720, 25 fps):
+Storyboard (16.1 s, 1280x720, 25 fps, 256-colour GIF):
   intro      the mark assembles, the wordmark rises letter by letter
   01 taskbar magnified bar card, a hover pill glides across the buttons
   02 start   Home -> All apps -> Categories, clicked with a cursor
@@ -76,9 +76,9 @@ FONT_FILES = {
 
 # Timeline, seconds.
 INTRO_END = 2.80
-SPANS = [(2.80, 5.56), (5.56, 9.00), (9.00, 11.72), (11.72, 14.32)]
-OUTRO_START = 14.32
-TOTAL = 16.48
+SPANS = [(2.80, 5.56), (5.56, 9.00), (9.00, 11.72), (11.72, 13.96)]
+OUTRO_START = 13.96
+TOTAL = OUTRO_START + 2.16
 FRAME_COUNT = round(TOTAL * FPS)
 
 CHAPTERS = [
@@ -625,10 +625,11 @@ def draw_bar(canvas, t):
         p = ease_out_expo((t - 2.02) / 0.86)
         dy = (1.0 - p) * 76.0
         alpha = clamp01((t - 2.02) / 0.28)
-    if t > 15.82:
-        p = ease_in_cubic((t - 15.82) / 0.48)
+    bar_out = OUTRO_START + 1.48
+    if t > bar_out:
+        p = ease_in_cubic((t - bar_out) / 0.48)
         dy = p * 80.0
-        alpha = 1.0 - clamp01((t - 16.22) / 0.22)
+        alpha = 1.0 - clamp01((t - (bar_out + 0.38)) / 0.22)
     paste_shadow(canvas, BAR_X, BAR_Y + dy, BAR_W, BAR_H, 8.0, 0.55 * alpha, blur=18, offset_y=8)
     paste_sprite(canvas, bar, BAR_X, BAR_Y + dy, alpha)
 
@@ -740,10 +741,14 @@ def draw_intro(canvas, t):
     corners = ((-1, -1), (1, -1), (-1, 1), (1, 1))
     for i, (sx, sy) in enumerate(corners):
         t0 = 0.18 + i * 0.035
-        pos = ease_out_back((t - t0) / 0.72, 1.45)
+        # Position converges without overshoot (the squares are only 8 px
+        # apart, so a spring in position would slam them into one blob);
+        # the spring lives in the scale instead, which reads as a pop.
+        pos = ease_out_cubic((t - t0) / 0.62)
+        pop = ease_out_back((t - t0) / 0.74, 1.7)
         a = ease_out_cubic((t - t0) / 0.26)
         off = (1.0 - pos) * 122.0
-        per.append((sx * off, sy * off + dy_out, 0.35 + 0.65 * pos, a * a_out))
+        per.append((sx * off, sy * off + dy_out, 0.35 + 0.65 * pop, a * a_out))
     draw_mark(canvas, cx, cy, 34.0, 8.0, per)
 
     for k, delay in enumerate((0.0, 0.16)):
@@ -796,10 +801,11 @@ def draw_outro(canvas, t):
     corners = ((-1, -1), (1, -1), (-1, 1), (1, 1))
     for i, (sx, sy) in enumerate(corners):
         t0 = 0.14 + i * 0.03
-        pos = ease_out_back((t - t0) / 0.66, 1.45)
+        pos = ease_out_cubic((t - t0) / 0.58)
+        pop = ease_out_back((t - t0) / 0.70, 1.7)
         a = ease_out_cubic((t - t0) / 0.24)
         off = (1.0 - pos) * 96.0
-        per.append((sx * off, sy * off + dy_out, 0.4 + 0.6 * pos, a * a_out))
+        per.append((sx * off, sy * off + dy_out, 0.4 + 0.6 * pop, a * a_out))
     draw_mark(canvas, cx, 248.0, 30.0, 7.0, per)
 
     word_letters(canvas, cx, 316.0, "RustShell", F["wordmark_s"], TEXT, t, 0.38, 0.03, 0.34, 32.0, a_out, dy_out)
@@ -1065,17 +1071,53 @@ def render_frame(frame_index):
 # ---------------------------------------------------------------------------
 # encoding
 # ---------------------------------------------------------------------------
-def encode_gif(frames_dir, out_path, colors=96, dither=Image.Dither.NONE):
+def build_palette(files, colors=256):
+    """One hybrid global palette sampled from the reel itself.
+
+    Subsamples with NEAREST keep exact source colours. Half of the palette is
+    a MEDIANCUT quantisation of the reel (it spends its entries on the dark
+    gradient, the card greys and the text antialiasing — everything the
+    picture is mostly made of), the other half is MAXCOVERAGE (it spends its
+    entries on the widest colour range: icon blues, oranges and greens).
+    Dithering is deliberately off: the GIF writer stores frame deltas, and
+    error-diffusion noise over a nearly full-frame delta turns a 4 MB file
+    into 44 MB.
+    """
+    step = max(1, len(files) // 24)
+    sample = files[::step][:24]
+    cols = 4
+    rows = (len(sample) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * 640, rows * 360), BG)
+    for i, path in enumerate(sample):
+        tile = Image.open(path).convert("RGB").resize((640, 360), Image.NEAREST)
+        sheet.paste(tile, ((i % cols) * 640, (i // cols) * 360))
+    half = colors // 2
+    parts = (
+        sheet.quantize(colors=half, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE),
+        sheet.quantize(colors=colors - half, method=Image.Quantize.MAXCOVERAGE, dither=Image.Dither.NONE),
+    )
+    merged = []
+    seen = set()
+    for image, count in zip(parts, (half, colors - half)):
+        values = image.getpalette()[: count * 3]
+        for i in range(0, len(values), 3):
+            rgb = (values[i], values[i + 1], values[i + 2])
+            if rgb not in seen:
+                seen.add(rgb)
+                merged.append(rgb)
+    while len(merged) < colors:
+        merged.append((0, 0, 0))
+    flat = [channel for rgb in merged[:colors] for channel in rgb]
+    palette = Image.new("P", (1, 1))
+    palette.putpalette(flat + [0] * (768 - len(flat)))
+    return palette
+
+
+def encode_gif(frames_dir, out_path, colors=256, dither=Image.Dither.NONE):
     files = sorted(frames_dir.glob("frame_*.png"))
     if not files:
         raise SystemExit(f"no frames in {frames_dir} - run 'render' first")
-    step = max(1, len(files) // 16)
-    sample = files[::step][:16]
-    sheet = Image.new("RGB", (320 * 4, 180 * 4), BG)
-    for i, path in enumerate(sample):
-        image = Image.open(path).convert("RGB").resize((320, 180), Image.BILINEAR)
-        sheet.paste(image, ((i % 4) * 320, (i // 4) * 180))
-    palette = sheet.quantize(colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    palette = build_palette(files, colors)
     frames = []
     for path in files:
         image = Image.open(path).convert("RGB")
@@ -1142,6 +1184,8 @@ def render():
 
 def main():
     args = sys.argv[1:]
+    keep = "--keep" in args
+    args = [value for value in args if value != "--keep"]
     command = args[0] if args else "all"
     init()
     if command == "preview":
@@ -1155,7 +1199,8 @@ def main():
         encode_gif(FRAMES, OUT)
         size = OUT.stat().st_size
         print(f"wrote {OUT.relative_to(ROOT)} ({size / 1e6:.2f} MB) in {time.time() - started:.1f}s")
-        shutil.rmtree(FRAMES, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(FRAMES, ignore_errors=True)
 
 
 if __name__ == "__main__":
