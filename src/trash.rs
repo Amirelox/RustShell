@@ -198,18 +198,45 @@ fn move_one(
             bytes,
         });
     }
-    // Different volume: copy through our own engine, then delete the source.
-    let report = fsops::copy(&[source.to_path_buf()], root, Conflict::KeepBoth, progress);
+    // Different volume: copy through our own engine into the directory that
+    // actually holds `target`, then delete the source. Copying into the bin
+    // (the old `root`) put restored items right back into the bin.
+    let copy_root = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(root);
+    let report = fsops::copy(
+        &[source.to_path_buf()],
+        copy_root,
+        Conflict::KeepBoth,
+        progress,
+    );
+    // `fsops::copy` names the copy after `source`, which may differ from
+    // `target` (a ` - Restored` suffix, or a stored ` - Copy` name). Remember
+    // the path it actually chose so cleanup and the final rename use it.
+    let landed = report.pairs.last().map(|(_, path)| path.clone());
     if report.cancelled {
         // The copy stopped early: keep the source and drop any partial copy
         // using a fresh, uncancelled progress so cleanup cannot be skipped.
-        if target.exists() {
-            let _ = fsops::delete(&[target.to_path_buf()], &Progress::new());
+        if let Some(path) = landed.as_ref().filter(|path| path.exists()) {
+            let _ = fsops::delete(std::slice::from_ref(path), &Progress::new());
         }
         return Ok(MoveResult::Cancelled);
     }
     if let Some(error) = report.first_error() {
+        if let Some(path) = landed.as_ref().filter(|path| path.exists()) {
+            let _ = fsops::delete(std::slice::from_ref(path), &Progress::new());
+        }
         return Err(error);
+    }
+    let Some(landed) = landed else {
+        return Err(format!("could not copy {}", source.display()));
+    };
+    if landed != target {
+        if let Err(error) = fs::rename(&landed, target) {
+            let _ = fsops::delete(&[landed], &Progress::new());
+            return Err(error.to_string());
+        }
     }
     let _ = fsops::delete(&[source.to_path_buf()], progress);
     Ok(MoveResult::Done {
@@ -583,5 +610,75 @@ mod tests {
             read_index_at(&index).is_empty(),
             "no trash index entry may be recorded"
         );
+    }
+
+    /// Restoring an item when `fs::rename` fails must put the copy at the
+    /// original path, not back into the bin. Keeping `big.bin` open forces
+    /// `move_one` onto the cross-volume copy fallback on a single volume; the
+    /// handle allows delete so the source can still be removed.
+    #[test]
+    fn restore_copy_fallback_recreates_original_path() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let root = scratch("restore-copy-fallback");
+        let _cleanup = Cleanup(root.clone());
+        let bin = root.join("bin");
+        let index = root.join("index.tsv");
+        let original_folder = root.join("original").join("folder");
+        fs::create_dir_all(&original_folder).unwrap();
+        let payload = vec![0x5Au8; 64 * 1024];
+        fs::write(original_folder.join("big.bin"), &payload).unwrap();
+
+        let progress = Progress::new();
+        let (report, stored) = move_into(
+            &bin,
+            &index,
+            std::slice::from_ref(&original_folder),
+            &progress,
+        );
+        assert_eq!(stored.len(), 1, "item must land in the bin: {report:?}");
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let stored_big = bin.join("folder").join("big.bin");
+        assert!(stored_big.exists(), "stored item must exist before restore");
+        assert!(!original_folder.exists());
+
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&stored_big)
+            .unwrap();
+
+        let report = restore_from(&bin, &index, None, &Progress::new());
+
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!report.cancelled, "restore must not report cancellation");
+        let restored = original_folder.join("big.bin");
+        assert!(
+            restored.exists(),
+            "restore must recreate the original path, not copy back into the bin"
+        );
+        let restored_content = fs::read(&restored).unwrap();
+        assert!(
+            restored_content == payload,
+            "restored content must match the original payload"
+        );
+        let bin_entries: Vec<String> = fs::read_dir(&bin)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !bin_entries.iter().any(|name| name.contains("Copy")),
+            "restore must not leave a copy in the bin: {bin_entries:?}"
+        );
+        assert!(
+            read_index_at(&index).is_empty(),
+            "restore must clear the index entry"
+        );
+        drop(handle);
     }
 }
