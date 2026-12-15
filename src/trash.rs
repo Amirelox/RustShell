@@ -171,12 +171,19 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Outcome of `move_one`: either the item landed (with its counts) or the
+/// operation was cancelled before the source could be removed.
+enum MoveResult {
+    Done { items: u64, bytes: u64 },
+    Cancelled,
+}
+
 fn move_one(
     source: &Path,
     target: &Path,
     root: &Path,
     progress: &Arc<Progress>,
-) -> Result<(u64, u64), String> {
+) -> Result<MoveResult, String> {
     if target.exists() {
         return Err(format!("{} already exists in the bin", target.display()));
     }
@@ -186,15 +193,29 @@ fn move_one(
         for _ in 0..items {
             progress.finish_item();
         }
-        return Ok((items.max(1), bytes));
+        return Ok(MoveResult::Done {
+            items: items.max(1),
+            bytes,
+        });
     }
     // Different volume: copy through our own engine, then delete the source.
     let report = fsops::copy(&[source.to_path_buf()], root, Conflict::KeepBoth, progress);
+    if report.cancelled {
+        // The copy stopped early: keep the source and drop any partial copy
+        // using a fresh, uncancelled progress so cleanup cannot be skipped.
+        if target.exists() {
+            let _ = fsops::delete(&[target.to_path_buf()], &Progress::new());
+        }
+        return Ok(MoveResult::Cancelled);
+    }
     if let Some(error) = report.first_error() {
         return Err(error);
     }
     let _ = fsops::delete(&[source.to_path_buf()], progress);
-    Ok((report.items as u64, report.bytes))
+    Ok(MoveResult::Done {
+        items: report.items,
+        bytes: report.bytes,
+    })
 }
 
 fn move_into(
@@ -220,7 +241,7 @@ fn move_into(
         }
         progress.set_current(name.to_string_lossy().to_string());
         match move_one(source, &target, root, progress) {
-            Ok((items, bytes)) => {
+            Ok(MoveResult::Done { items, bytes }) => {
                 report.items += items;
                 report.bytes += bytes;
                 stored.push(target.clone());
@@ -235,6 +256,10 @@ fn move_into(
                     }
                     write_index_at(index, &entries);
                 }
+            }
+            Ok(MoveResult::Cancelled) => {
+                report.cancelled = true;
+                break;
             }
             Err(error) => report.failed.push((source.clone(), error)),
         }
@@ -345,9 +370,14 @@ fn restore_from(
         }
         progress.set_current(name.clone());
         match move_one(&stored, &target, root, progress) {
-            Ok((items, bytes)) => {
+            Ok(MoveResult::Done { items, bytes }) => {
                 report.items += items;
                 report.bytes += bytes;
+            }
+            Ok(MoveResult::Cancelled) => {
+                report.cancelled = true;
+                remaining.insert(position, (name, original, time));
+                break;
             }
             Err(error) => {
                 report.failed.push((stored.clone(), error));
@@ -470,5 +500,88 @@ mod tests {
         assert!(report.failed.is_empty(), "{:?}", report.failed);
         assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Cancelling a cross-volume move into the bin must never delete the
+    /// source. On Windows a directory cannot be renamed while a file inside it
+    /// has an open handle, so keeping `big.bin` open forces `move_one` onto the
+    /// cross-volume copy fallback on a single volume. The handle is opened
+    /// with `FILE_SHARE_DELETE` so the buggy delete path can still remove the
+    /// source, which is exactly the data loss this test guards against.
+    #[test]
+    fn cancelled_cross_volume_move_keeps_the_source() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let root = scratch("cancel-cross-volume");
+        let _cleanup = Cleanup(root.clone());
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let source = root.join("src").join("folder");
+        fs::create_dir_all(&source).unwrap();
+        let payload = vec![0x5Au8; 64 * 1024];
+        let big = source.join("big.bin");
+        fs::write(&big, &payload).unwrap();
+
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&big)
+            .unwrap();
+
+        let target = bin.join("folder");
+        assert!(!target.exists());
+        let progress = Progress::new();
+        progress.cancel();
+
+        // The return type may change to signal cancellation, so the test only
+        // checks the data-safety contract rather than the result shape.
+        let _ = move_one(&source, &target, &bin, &progress);
+
+        assert!(
+            source.join("big.bin").exists(),
+            "a cancelled cross-volume move must not delete the source"
+        );
+        let kept = fs::read(&big).unwrap();
+        assert!(kept == payload, "cancelled move must preserve the content");
+        assert!(
+            !target.exists(),
+            "a cancelled move must not leave a copy in the bin"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn cancelled_move_into_before_start_reports_cancelled_and_skips_index() {
+        let root = scratch("cancel-move-into");
+        let _cleanup = Cleanup(root.clone());
+        let bin = root.join("bin");
+        let index = root.join("index.tsv");
+        let source = root.join("notes.txt");
+        fs::write(&source, b"keep me").unwrap();
+
+        let progress = Progress::new();
+        progress.cancel();
+        let (report, stored) = move_into(&bin, &index, std::slice::from_ref(&source), &progress);
+
+        assert!(report.cancelled, "report must flag cancellation");
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(stored.is_empty(), "nothing may be stored: {stored:?}");
+        assert!(source.exists(), "source must survive cancellation");
+        assert!(
+            read_index_at(&index).is_empty(),
+            "no trash index entry may be recorded"
+        );
     }
 }
