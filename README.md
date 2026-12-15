@@ -69,12 +69,6 @@ RustShell replaces the Windows 11 taskbar with one process written from scratch.
 
 Every image above is taken from the live shell by [`tools/make-media.py`](tools/make-media.py) — window rectangles are grabbed with `BitBlt` while the real UI is driven with synthetic input, then composed onto clean cards so nothing of the desktop wallpaper leaks in.
 
-### Live walkthrough
-
-<a href="docs/media/demo.gif"><img src="docs/media/demo.gif" width="502" alt="Recorded walkthrough of the running shell: Start menu fade-in, All apps, Categories, window previews and the task-button menu"></a>
-
-A raw recording of the running shell — the pointer clicks through Start (fade-in, All apps, Categories), the window previews and the task-button menu while every frame is grabbed from the live windows. Nothing is staged; the design work is in the motion reel at the top.
-
 ## Motion design
 
 *Motion design* — the craft of setting graphic design, typography and interface in motion to communicate and direct attention — lives in RustShell on two levels: a **motion language** the shell implements at runtime, and a **motion reel** that presents the product through movement instead of a screen recording.
