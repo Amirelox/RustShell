@@ -253,10 +253,16 @@ pub unsafe fn toggle(anchor: Anchor) {
         state.scroll = 0;
         state.hovered = None;
         state.last_size = D2D_SIZE_F::default();
-        state.rebuild_filtered();
+        // Every open starts on Home, not on the tab or category that was open
+        // before the menu was closed — the same rule Start follows in Windows.
+        state.set_view(View::Home);
         state.layout_sections();
-        position(hwnd, anchor);
+        // Store the new anchor before `position` moves the window. A move onto a
+        // monitor with a different DPI sends WM_DPICHANGED synchronously, and
+        // that handler re-places the window from `state.anchor` — with the old
+        // anchor still in place the Start menu opened on the previous monitor.
         state.anchor = Some(anchor);
+        position(hwnd, anchor);
     }
 
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -515,6 +521,8 @@ impl Launcher {
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
 
+        let mut resize_error: Option<windows::core::Error> = None;
+        let mut resize_lost = false;
         match &self.target {
             None => {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
@@ -552,10 +560,20 @@ impl Launcher {
             Some(target) => {
                 let size = target.GetPixelSize();
                 if size.width != width || size.height != height {
-                    target.Resize(&D2D_SIZE_U { width, height })?;
+                    if let Err(error) = target.Resize(&D2D_SIZE_U { width, height }) {
+                        resize_lost = crate::gfx::device_lost(error.code());
+                        resize_error = Some(error);
+                    }
                 }
                 target.SetDpi(dpi, dpi);
             }
+        }
+        if let Some(error) = resize_error {
+            if resize_lost {
+                crate::trace::line("launcher: render target lost on resize, rebuilding");
+                self.target = None;
+            }
+            return Err(error);
         }
 
         Ok(())
@@ -1060,10 +1078,19 @@ impl Launcher {
     unsafe fn paint(&mut self) {
         let mut paint = PAINTSTRUCT::default();
         let _ = BeginPaint(self.hwnd, &mut paint);
-        if self.ensure_target().is_ok() {
-            self.draw();
-        }
+        let retry = match self.ensure_target() {
+            Ok(()) => {
+                self.draw();
+                // `draw` drops the target when the device was lost; paint again
+                // at once so the window rebuilds it instead of staying black.
+                self.target.is_none()
+            }
+            Err(error) => crate::gfx::device_lost(error.code()),
+        };
         let _ = EndPaint(self.hwnd, &paint);
+        if retry {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     unsafe fn draw(&mut self) {
@@ -1175,7 +1202,10 @@ impl Launcher {
         self.draw_footer(&target, size);
         self.draw_icon_jobs(jobs);
 
-        let _ = target.EndDraw(None, None);
+        if crate::gfx::end_frame(&target) {
+            crate::trace::line("launcher: display device lost, rebuilding target");
+            self.target = None;
+        }
     }
 
     fn power_rect(&self, size: D2D_SIZE_F) -> D2D_RECT_F {

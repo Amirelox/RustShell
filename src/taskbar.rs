@@ -95,6 +95,11 @@ const SYSTEM_TRAY_WIDTH: f32 = crate::tokens::SYSTEM_TRAY_WIDTH;
 pub(crate) const WM_APP_REFRESH: u32 = WM_APP + 1;
 pub const WM_APP_SYNC_MONITORS: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
+/// `WM_POWERBROADCAST` wParam values (winuser.h `PBT_APM*`) — not exported by
+/// the `windows` crate, so spelled out here.
+const PBT_APMRESUMECRITICAL: usize = 0x0006;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const FONT_PRIMARY: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_FALLBACK: PCWSTR = w!("Segoe UI");
@@ -702,6 +707,8 @@ impl Taskbar {
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
 
+        let mut resize_error: Option<windows::core::Error> = None;
+        let mut resize_lost = false;
         match &self.target {
             None => {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
@@ -734,17 +741,50 @@ impl Taskbar {
                     Some(target.CreateSolidColorBrush(&self.theme.on_accent, None)?);
                 self.gdi = target.cast::<ID2D1GdiInteropRenderTarget>().ok();
                 self.target = Some(target);
+                crate::trace::line(&format!(
+                    "taskbar: render target created {width}x{height} at {dpi:.0} dpi"
+                ));
             }
             Some(target) => {
                 let size = target.GetPixelSize();
                 if size.width != width || size.height != height {
-                    target.Resize(&D2D_SIZE_U { width, height })?;
+                    if let Err(error) = target.Resize(&D2D_SIZE_U { width, height }) {
+                        resize_lost = crate::gfx::device_lost(error.code());
+                        resize_error = Some(error);
+                    }
                 }
                 target.SetDpi(dpi, dpi);
             }
         }
+        if let Some(error) = resize_error {
+            if resize_lost {
+                crate::trace::line("taskbar: render target lost on resize, rebuilding");
+                self.reset_target();
+            }
+            return Err(error);
+        }
 
         Ok(())
+    }
+
+    /// Drops the Direct2D target so the next paint builds a new one, brushes
+    /// included. A hwnd render target never recovers from a lost device on its
+    /// own, which is what used to leave the bar black after sleep or a display
+    /// mode change.
+    fn reset_target(&mut self) {
+        self.target = None;
+        self.gdi = None;
+    }
+
+    /// Ends the Direct2D frame for this paint; the target is dropped when the
+    /// device was lost so `paint` can schedule a rebuild right away.
+    fn finish_frame(&mut self, target: &ID2D1HwndRenderTarget) {
+        unsafe {
+            if crate::gfx::end_frame(target) {
+                crate::trace::line("taskbar: display device lost, rebuilding target");
+                self.reset_target();
+            }
+        }
     }
 
     unsafe fn refresh_windows(&mut self) -> bool {
@@ -1142,10 +1182,19 @@ impl Taskbar {
     unsafe fn paint(&mut self) {
         let mut paint = PAINTSTRUCT::default();
         let _ = BeginPaint(self.hwnd, &mut paint);
-        if self.ensure_target().is_ok() {
-            self.draw();
-        }
+        let retry = match self.ensure_target() {
+            Ok(()) => {
+                self.draw();
+                // `draw` drops the target when the device was lost; paint again
+                // at once so the bar rebuilds it instead of staying black.
+                self.target.is_none()
+            }
+            Err(error) => crate::gfx::device_lost(error.code()),
+        };
         let _ = EndPaint(self.hwnd, &paint);
+        if retry {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     unsafe fn draw(&mut self) {
@@ -1260,7 +1309,7 @@ impl Taskbar {
 
         if let Some(muted) = &self.muted {
             if crate::settings::current().hide_clock {
-                let _ = target.EndDraw(None, None);
+                self.finish_frame(&target);
                 return;
             }
             if self.hovered == Some(Hit::Clock) || crate::notify::is_open() {
@@ -1303,7 +1352,7 @@ impl Taskbar {
             );
         }
 
-        let _ = target.EndDraw(None, None);
+        self.finish_frame(&target);
     }
 
     unsafe fn fill_button(
@@ -3938,6 +3987,12 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            // A mode change rebuilds every DXGI swap chain; throw the target away
+            // so the repaint below draws into a fresh one.
+            if let Some(taskbar) = state(hwnd) {
+                taskbar.reset_target();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             let host = HOST_HWND.load(Ordering::Relaxed);
             if host != 0 {
                 let _ = PostMessageW(
@@ -3948,6 +4003,29 @@ pub unsafe extern "system" fn wndproc(
                 );
             } else if let Some(taskbar) = state(hwnd) {
                 taskbar.position();
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            match wparam.0 {
+                // Resuming from sleep is the classic moment for DXGI to hand
+                // back a removed device. Waiting for EndDraw to notice would
+                // leave the bar black until something else repainted it.
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
+                    if let Some(taskbar) = state(hwnd) {
+                        crate::trace::line("taskbar: resume, rebuilding the render target");
+                        taskbar.reset_target();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    LRESULT(1)
+                }
+                _ => LRESULT(1),
+            }
+        }
+        WM_DWMCOMPOSITIONCHANGED => {
+            if let Some(taskbar) = state(hwnd) {
+                taskbar.reset_target();
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }

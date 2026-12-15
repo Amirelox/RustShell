@@ -308,6 +308,8 @@ impl Calendar {
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
 
+        let mut resize_error: Option<windows::core::Error> = None;
+        let mut resize_lost = false;
         match &self.target {
             None => {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
@@ -341,10 +343,20 @@ impl Calendar {
             Some(target) => {
                 let size = target.GetPixelSize();
                 if size.width != width || size.height != height {
-                    target.Resize(&D2D_SIZE_U { width, height })?;
+                    if let Err(error) = target.Resize(&D2D_SIZE_U { width, height }) {
+                        resize_lost = crate::gfx::device_lost(error.code());
+                        resize_error = Some(error);
+                    }
                 }
                 target.SetDpi(dpi, dpi);
             }
+        }
+        if let Some(error) = resize_error {
+            if resize_lost {
+                crate::trace::line("calendar: render target lost on resize, rebuilding");
+                self.target = None;
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -352,10 +364,19 @@ impl Calendar {
     unsafe fn paint(&mut self) {
         let mut paint = PAINTSTRUCT::default();
         let _ = BeginPaint(self.hwnd, &mut paint);
-        if self.ensure_target().is_ok() {
-            self.draw();
-        }
+        let retry = match self.ensure_target() {
+            Ok(()) => {
+                self.draw();
+                // `draw` drops the target when the device was lost; paint again
+                // at once so the window rebuilds it instead of staying black.
+                self.target.is_none()
+            }
+            Err(error) => crate::gfx::device_lost(error.code()),
+        };
         let _ = EndPaint(self.hwnd, &paint);
+        if retry {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     unsafe fn draw(&mut self) {
@@ -564,7 +585,10 @@ impl Calendar {
             }
         }
 
-        let _ = target.EndDraw(None, None);
+        if crate::gfx::end_frame(&target) {
+            crate::trace::line("calendar: display device lost, rebuilding target");
+            self.target = None;
+        }
     }
 
     unsafe fn draw_arrow(&self, target: &ID2D1HwndRenderTarget, rect: D2D_RECT_F, direction: i32) {
@@ -708,8 +732,11 @@ pub unsafe fn toggle(anchor: crate::launcher::Anchor) {
         calendar.selected = None;
         calendar.hovered_day = None;
         calendar.hovered_arrow = None;
-        position(hwnd, anchor);
+        // Set before positioning: moving to another monitor's DPI fires
+        // WM_DPICHANGED synchronously, and that handler re-places the flyout
+        // from `calendar.anchor`.
         calendar.anchor = Some(anchor);
+        position(hwnd, anchor);
     }
 
     let _ = ShowWindow(hwnd, SW_SHOW);

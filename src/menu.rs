@@ -190,6 +190,8 @@ impl Menu {
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
 
+        let mut resize_error: Option<windows::core::Error> = None;
+        let mut resize_lost = false;
         match &self.target {
             None => {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
@@ -225,10 +227,20 @@ impl Menu {
             Some(target) => {
                 let size = target.GetPixelSize();
                 if size.width != width || size.height != height {
-                    target.Resize(&D2D_SIZE_U { width, height })?;
+                    if let Err(error) = target.Resize(&D2D_SIZE_U { width, height }) {
+                        resize_lost = crate::gfx::device_lost(error.code());
+                        resize_error = Some(error);
+                    }
                 }
                 target.SetDpi(dpi, dpi);
             }
+        }
+        if let Some(error) = resize_error {
+            if resize_lost {
+                crate::trace::line("menu: render target lost on resize, rebuilding");
+                self.target = None;
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -344,10 +356,19 @@ impl Menu {
     unsafe fn paint(&mut self) {
         let mut paint = PAINTSTRUCT::default();
         let _ = BeginPaint(self.hwnd, &mut paint);
-        if self.ensure_target().is_ok() {
-            self.draw();
-        }
+        let retry = match self.ensure_target() {
+            Ok(()) => {
+                self.draw();
+                // `draw` drops the target when the device was lost; paint again
+                // at once so the window rebuilds it instead of staying black.
+                self.target.is_none()
+            }
+            Err(error) => crate::gfx::device_lost(error.code()),
+        };
         let _ = EndPaint(self.hwnd, &paint);
+        if retry {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     unsafe fn draw(&mut self) {
@@ -424,7 +445,10 @@ impl Menu {
 
         self.draw_row_icons(&target);
 
-        let _ = target.EndDraw(None, None);
+        if crate::gfx::end_frame(&target) {
+            crate::trace::line("menu: display device lost, rebuilding target");
+            self.target = None;
+        }
     }
 
     unsafe fn draw_row_icons(&self, target: &ID2D1HwndRenderTarget) {
