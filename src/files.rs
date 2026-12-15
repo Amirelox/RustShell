@@ -61,9 +61,9 @@ use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_OEM_5, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_OEM_5, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Desktop,
@@ -133,6 +133,8 @@ const GLYPH_TREE_CLOSED: &str = "\u{E76C}";
 
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// True for `--files-only`: closing the manager window ends the process.
+static STANDALONE: AtomicBool = AtomicBool::new(false);
 /// Which monitor the window opens on: `None` = primary, `Some(index)` = that
 /// monitor in enumeration order. Set once from `--files-on=`.
 static PREFERRED_MONITOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -318,6 +320,14 @@ struct TreeRow {
     path: PathBuf,
     depth: usize,
     expanded: bool,
+}
+
+/// A press on a row that can turn into an OLE drag once the pointer moves.
+struct DragPending {
+    start: (f32, f32),
+    paths: Vec<PathBuf>,
+    /// Filtered position to select on mouse-up if the press stays a plain click.
+    collapse: Option<usize>,
 }
 
 #[derive(Default)]
@@ -550,6 +560,7 @@ struct State {
     tree_root: Option<PathBuf>,
     shell_menu_paths: Vec<PathBuf>,
     shell_menu_extended: bool,
+    drag_pending: Option<DragPending>,
     thumb_bitmaps: RefCell<HashMap<(PathBuf, u32), ID2D1Bitmap>>,
     preview_info: RefCell<PreviewInfo>,
 }
@@ -685,6 +696,7 @@ impl State {
             tree_root: None,
             shell_menu_paths: Vec::new(),
             shell_menu_extended: false,
+            drag_pending: None,
             thumb_bitmaps: RefCell::new(HashMap::new()),
             preview_info: RefCell::new(PreviewInfo::default()),
         };
@@ -4026,6 +4038,13 @@ unsafe fn ensure_window() -> windows::core::Result<HWND> {
     Ok(hwnd)
 }
 
+/// Marks this process as a standalone file manager (`--files-only`), where
+/// closing the window must also post `WM_QUIT`. Inside the taskbar process the
+/// window can be closed and reopened without ending the shell.
+pub fn set_standalone(standalone: bool) {
+    STANDALONE.store(standalone, Ordering::Relaxed);
+}
+
 /// Picks the monitor the window should open on. `RUSTSHELL_FILES_ON` accepts
 /// `0`/`1`/… (enumeration order) or `secondary`. Anything else keeps the
 /// primary monitor.
@@ -5057,10 +5076,22 @@ unsafe fn drop_files(state: &mut State, hdrop: HDROP) {
     let _ = DragQueryPoint(hdrop, &mut point);
     let scale = GetDpiForWindow(state.hwnd).max(96) as f32 / 96.0;
     let dips = (point.x as f32 / scale, point.y as f32 / scale);
+    if let Some(pane) = state.pane_at(dips.0, dips.1) {
+        if pane != state.active_pane {
+            state.select_pane(pane);
+            state.update_layout();
+        }
+    }
     let destination = match state.hit(dips.0, dips.1) {
         Zone::Row(index) if state.entries[index].is_dir => state.entries[index].path.clone(),
         Zone::Sidebar(index) => state
             .sidebar_target(index)
+            .filter(|path| path.is_dir() && !crate::trash::is_root(path))
+            .unwrap_or_else(|| state.current.clone()),
+        Zone::Tree(index) => state
+            .tree_rows
+            .get(index)
+            .map(|row| row.path.clone())
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| state.current.clone()),
         _ => state.current.clone(),
@@ -5474,6 +5505,8 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut start_drag: Option<DragPending> = None;
+            let mut release_capture = false;
             if let Some(state) = state(hwnd) {
                 let (x, y) = mouse_dips(hwnd, lparam);
                 let zone = state.hit(x, y);
@@ -5491,6 +5524,36 @@ unsafe extern "system" fn wndproc(
                     if TrackMouseEvent(&mut track).is_ok() {
                         state.tracking_mouse = true;
                     }
+                }
+                if wparam.0 & 0x0001 != 0 {
+                    if let Some(pending) = state.drag_pending.as_ref() {
+                        let dx = x - pending.start.0;
+                        let dy = y - pending.start.1;
+                        if dx * dx + dy * dy >= 36.0 {
+                            start_drag = state.drag_pending.take();
+                        }
+                    }
+                } else if state.drag_pending.take().is_some() {
+                    release_capture = true;
+                }
+            }
+            if release_capture {
+                let _ = ReleaseCapture();
+            }
+            if let Some(pending) = start_drag {
+                let _ = ReleaseCapture();
+                if let Some(state) = state(hwnd) {
+                    state.pressed = None;
+                    state.last_click = None;
+                    state.hover = None;
+                }
+                let moved =
+                    crate::drag::drag_files(hwnd, &pending.paths, ctrl_down(), shift_down());
+                if let Some(state) = state(hwnd) {
+                    if moved {
+                        refresh_every_pane(state);
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
             LRESULT(0)
@@ -5521,6 +5584,9 @@ unsafe extern "system" fn wndproc(
                     state.address = state.current.display().to_string();
                     state.update_breadcrumbs();
                 }
+                if !matches!(zone, Zone::Row(_)) {
+                    state.drag_pending = None;
+                }
                 match zone {
                     Zone::Address => set_focus(state, Focus::Address),
                     Zone::Search => set_focus(state, Focus::Search),
@@ -5543,7 +5609,20 @@ unsafe extern "system" fn wndproc(
                             .unwrap_or(0);
                         let ctrl = ctrl_down();
                         let shift = shift_down();
-                        state.select_position(position, shift, ctrl);
+                        let was_selected = state
+                            .entries
+                            .get(index)
+                            .map(|entry| state.selection.contains(&entry.path))
+                            .unwrap_or(false);
+                        let mut collapse = None;
+                        if !ctrl && !shift && was_selected && state.selection.len() > 1 {
+                            // Keep a multi-file selection intact so it can be
+                            // dragged as a group; a plain click collapses it on
+                            // mouse-up instead.
+                            collapse = Some(position);
+                        } else {
+                            state.select_position(position, shift, ctrl);
+                        }
                         let now = Instant::now();
                         let double = state
                             .last_click
@@ -5554,7 +5633,23 @@ unsafe extern "system" fn wndproc(
                             .unwrap_or(false);
                         state.last_click = Some((index, now));
                         if double {
+                            state.select_position(position, false, false);
                             open_selection(state);
+                            state.drag_pending = None;
+                        } else if !crate::trash::is_root(&state.current) {
+                            let paths: Vec<PathBuf> = state
+                                .selected_entries()
+                                .iter()
+                                .map(|entry| entry.path.clone())
+                                .collect();
+                            if !paths.is_empty() {
+                                state.drag_pending = Some(DragPending {
+                                    start: (x, y),
+                                    paths,
+                                    collapse,
+                                });
+                                let _ = SetCapture(hwnd);
+                            }
                         }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -5577,7 +5672,15 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let collapse_position = state(hwnd)
+                .and_then(|state| state.drag_pending.take())
+                .and_then(|pending| pending.collapse);
+            let _ = ReleaseCapture();
             if let Some(state) = state(hwnd) {
+                if let Some(position) = collapse_position {
+                    state.select_position(position, false, false);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 let (x, y) = mouse_dips(hwnd, lparam);
                 let zone = state.pressed.take();
                 if zone.as_ref() == Some(&state.hit(x, y)) {
@@ -5649,6 +5752,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(state) = state(hwnd) {
+                state.drag_pending = None;
                 let (x, y) = mouse_dips(hwnd, lparam);
                 if let Some(pane) = state.pane_at(x, y) {
                     if pane != state.active_pane {
@@ -5670,6 +5774,9 @@ unsafe extern "system" fn wndproc(
         }
         WM_RBUTTONUP => {
             if let Some(state) = state(hwnd) {
+                if state.drag_pending.take().is_some() {
+                    let _ = ReleaseCapture();
+                }
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
                 let mut client = point;
@@ -5847,6 +5954,9 @@ unsafe extern "system" fn wndproc(
             }
             WINDOW_HWND.store(0, Ordering::Relaxed);
             crate::taskbar::refresh_bars();
+            if STANDALONE.load(Ordering::Relaxed) {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),

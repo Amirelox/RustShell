@@ -6,6 +6,7 @@ mod audio;
 mod bench;
 mod calendar;
 mod desktops;
+mod drag;
 mod files;
 mod fsops;
 mod gfx;
@@ -39,7 +40,7 @@ mod tray;
 mod wallpaper;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -216,7 +217,9 @@ fn main() -> windows::core::Result<()> {
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // OleInitialize (not plain CoInitializeEx) is required for DoDragDrop:
+        // dragging files out of RustShell Files is an OLE drag operation.
+        let _ = OleInitialize(None);
 
         let instance = GetModuleHandleW(None)?;
         let hinstance = windows::Win32::Foundation::HINSTANCE(instance.0);
@@ -338,7 +341,7 @@ fn main() -> windows::core::Result<()> {
             DispatchMessageW(&message);
         }
 
-        CoUninitialize();
+        OleUninitialize();
     }
 
     Ok(())
@@ -355,14 +358,15 @@ fn clean_path_argument(value: &str) -> String {
 fn run_files_only(path: Option<String>) -> windows::core::Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
+        files::set_standalone(true);
         files::open(path.as_deref())?;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        CoUninitialize();
+        OleUninitialize();
     }
     Ok(())
 }
