@@ -79,6 +79,7 @@ unsafe extern "system" fn host_wndproc(
 }
 
 fn main() -> windows::core::Result<()> {
+    install_panic_hook();
     let mut config = taskbar::Config::from_args();
     let mut files_request: Option<Option<String>> = None;
     let mut files_only = false;
@@ -115,6 +116,14 @@ fn main() -> windows::core::Result<()> {
         }
     }
     trace::init();
+    // `--watchdog=<pid>`: helper spawned by `--replace`; waits for the shell
+    // and brings Explorer's taskbar back if it dies without restoring it.
+    if let Some(value) = std::env::args()
+        .skip(1)
+        .find_map(|argument| argument.strip_prefix("--watchdog=").map(str::to_string))
+    {
+        return run_watchdog(value.parse().ok());
+    }
     theme::refresh_flyout();
     settings::reload();
 
@@ -326,6 +335,7 @@ fn main() -> windows::core::Result<()> {
             }
         }
         if taskbar::Config::from_args().replace_native {
+            spawn_watchdog();
             taskbar::hide_native_taskbars();
         }
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -345,6 +355,88 @@ fn main() -> windows::core::Result<()> {
     }
 
     Ok(())
+}
+
+/// Appends every panic to `%TEMP%\rustshell.log`, even in the release build
+/// which has no console to print it to. The default hook stays in place so a
+/// debug console still shows the message.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        trace::always(&format!("panic in thread {name}: {info}"));
+        default_hook(info);
+    }));
+}
+
+/// `--watchdog=<pid>`: a tiny helper started by `--replace` that waits for the
+/// shell process and restores Explorer's taskbar when the shell dies without
+/// doing so itself (crash, abort, kill). Exit code 0 means the shell shut down
+/// cleanly and already brought the native bars back.
+fn run_watchdog(pid: Option<u32>) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_ACCESS_RIGHTS,
+        PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    };
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    unsafe {
+        let Ok(process) = OpenProcess(
+            PROCESS_ACCESS_RIGHTS(SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0),
+            false,
+            pid,
+        ) else {
+            return Ok(());
+        };
+        let _ = WaitForSingleObject(process, INFINITE);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(process, &mut code);
+        let _ = CloseHandle(process);
+        if code == 0 || code == STILL_ACTIVE.0 as u32 {
+            return Ok(());
+        }
+        // A second shell may be taking over; restoring Explorer's bar then
+        // would put two taskbars on the screen.
+        let another_bar = windows::Win32::UI::WindowsAndMessaging::FindWindowExW(
+            None,
+            None,
+            CLASS_NAME,
+            PCWSTR::null(),
+        );
+        if another_bar.is_ok() {
+            trace::always(&format!(
+                "watchdog: shell {pid} exited with 0x{code:08X}, another RustShell bar is running"
+            ));
+            return Ok(());
+        }
+        let shown = taskbar::force_show_native_taskbars();
+        trace::always(&format!(
+            "watchdog: shell {pid} exited with 0x{code:08X}; restored {shown} native taskbar(s)"
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the watchdog copy of this executable for `--replace` runs: the only
+/// mode that hides Explorer's bar, so the only one that needs it.
+fn spawn_watchdog() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    match std::process::Command::new(executable)
+        .arg(format!("--watchdog={}", std::process::id()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(_) => trace::line("replace: watchdog spawned"),
+        Err(error) => trace::line(&format!("replace: watchdog failed to spawn: {error}")),
+    }
 }
 
 fn clean_path_argument(value: &str) -> String {

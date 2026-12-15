@@ -168,9 +168,13 @@ impl Report {
     }
 
     pub fn first_error(&self) -> Option<String> {
-        self.failed
-            .first()
-            .map(|(path, error)| format!("{}: {error}", path.display()))
+        self.failed.first().map(|(path, error)| {
+            if path.as_os_str().is_empty() {
+                error.clone()
+            } else {
+                format!("{}: {error}", path.display())
+            }
+        })
     }
 }
 
@@ -384,19 +388,99 @@ fn execute(plan: &Plan, progress: &Arc<Progress>) -> Executed {
     }
 }
 
+/// Sequence number for temporary `.part` names; combined with the process id it
+/// keeps concurrent workers (and leftovers from an earlier run) apart.
+static PART_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Temporary sibling of `target` that a copy writes into before renaming it
+/// over the real name. Living in the target directory keeps the rename on the
+/// same volume, and the leading dot plus the `.part` suffix make an orphan left
+/// by a crash obvious instead of looking like a complete file.
+pub fn part_path(target: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    if let Some(file) = target.file_name() {
+        name.push(file);
+        name.push(".");
+    }
+    name.push(format!(
+        "{}.{}.part",
+        std::process::id(),
+        PART_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    target.with_file_name(name)
+}
+
+/// Writes one planned file under a `.part` name and renames it into place only
+/// after the last chunk and the timestamp are written. A crash or a power cut
+/// mid-copy therefore never leaves a truncated file under the real name: only
+/// the `.part` sibling survives, and cancellation or errors remove it.
 fn copy_job(job: &FileJob, progress: &Arc<Progress>) -> io::Result<u64> {
-    let mut input = File::open(&job.source)?;
+    let part = part_path(&job.target);
+    match write_part(job, &part, progress) {
+        Ok(written) => match fs::rename(&part, &job.target) {
+            Ok(()) => {
+                progress.finish_item();
+                Ok(written)
+            }
+            Err(_) => {
+                // A target another process holds open with write sharing
+                // cannot be replaced by a rename, but it can still be
+                // overwritten in place; fall back to that so such files keep
+                // accepting copies.
+                let fallback = overwrite_from_part(&part, job);
+                let _ = fs::remove_file(&part);
+                fallback.map(|()| {
+                    progress.finish_item();
+                    written
+                })
+            }
+        },
+        Err(error) => {
+            let _ = fs::remove_file(&part);
+            Err(error)
+        }
+    }
+}
+
+fn overwrite_from_part(part: &Path, job: &FileJob) -> io::Result<()> {
+    let mut input = File::open(part)?;
     let mut output = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&job.target)?;
     let mut buffer = vec![0u8; CHUNK];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+    }
+    if let Some(modified) = job.modified {
+        unsafe {
+            let _ = SetFileTime(
+                HANDLE(output.as_raw_handle() as *mut _),
+                None,
+                None,
+                Some(&modified),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_part(job: &FileJob, part: &Path, progress: &Arc<Progress>) -> io::Result<u64> {
+    let mut input = File::open(&job.source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(part)?;
+    let mut buffer = vec![0u8; CHUNK];
     let mut written = 0u64;
     loop {
         if progress.is_cancelled() {
-            drop(output);
-            let _ = fs::remove_file(&job.target);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let read = input.read(&mut buffer)?;
@@ -423,8 +507,6 @@ fn copy_job(job: &FileJob, progress: &Arc<Progress>) -> io::Result<u64> {
             );
         }
     }
-    drop(output);
-    progress.finish_item();
     Ok(written)
 }
 
@@ -863,7 +945,89 @@ mod tests {
         assert!(destination.join("tree/a.txt").exists());
         assert!(destination.join("tree/nested/b.txt").exists());
         assert_eq!(progress.percent(), 100);
+        assert!(no_part_files(&destination), "leftover .part in destination");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn no_part_files(root: &Path) -> bool {
+        fn walk(path: &Path) -> bool {
+            let Ok(read) = fs::read_dir(path) else {
+                return true;
+            };
+            for entry in read.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".part") {
+                    return false;
+                }
+                if entry.path().is_dir() && !walk(&entry.path()) {
+                    return false;
+                }
+            }
+            true
+        }
+        walk(root)
+    }
+
+    #[test]
+    fn cancelled_copy_removes_part_and_keeps_existing_target() {
+        let root = scratch("part-cancel");
+        let source = root.join("source.bin");
+        fs::write(&source, vec![1u8; 4096]).unwrap();
+        let target = root.join("target.bin");
+        fs::write(&target, b"old").unwrap();
+        let progress = Progress::new();
+        progress.cancel();
+        let job = FileJob {
+            source,
+            target: target.clone(),
+            size: 4096,
+            modified: None,
+        };
+        let error = copy_job(&job, &progress).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(no_part_files(&root), "cancelled copy left a .part file");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_rename_removes_part_and_keeps_existing_target() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("part-rename");
+        let source = root.join("source.bin");
+        fs::write(&source, b"new").unwrap();
+        let target = root.join("target.bin");
+        fs::write(&target, b"old").unwrap();
+        // No FILE_SHARE_DELETE: the rename over the target must fail, which is
+        // the post-write error path that has to clean the .part up.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let job = FileJob {
+            source,
+            target: target.clone(),
+            size: 3,
+            modified: None,
+        };
+        assert!(copy_job(&job, &Progress::new()).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(no_part_files(&root), "failed rename left a .part file");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_paths_are_hidden_siblings() {
+        let target = scratch("part-name").join("report.txt");
+        let first = part_path(&target);
+        let second = part_path(&target);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), target.parent());
+        let name = first.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with(".report.txt."), "{name}");
+        assert!(name.ends_with(".part"), "{name}");
     }
 
     #[test]

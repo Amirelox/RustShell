@@ -4331,7 +4331,7 @@ unsafe fn start_op(state: &mut State, op: Op) {
     let _ = SetTimer(Some(state.hwnd), TIMER_JOB, 120, None);
     let _ = InvalidateRect(Some(state.hwnd), None, false);
     std::thread::spawn(move || {
-        let outcome = execute_op(op, &progress, measure);
+        let outcome = run_guarded(|| execute_op(op, &progress, measure));
         if let Ok(mut slot) = result.lock() {
             *slot = Some(outcome);
         }
@@ -4342,6 +4342,37 @@ unsafe fn start_op(state: &mut State, op: Op) {
             LPARAM(0),
         );
     });
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Runs one file operation and turns a panic into a failed report instead of a
+/// dead worker thread. Without this a panic would skip `WM_APP_JOB_DONE` and
+/// leave the UI stuck on "Copying…" forever; with it the job always finishes,
+/// the error lands in the status bar and the queue moves on.
+fn run_guarded(work: impl FnOnce() -> JobOutcome) -> JobOutcome {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            crate::trace::always(&format!("files: job panicked: {message}"));
+            JobOutcome {
+                report: fsops::Report {
+                    failed: vec![(PathBuf::new(), format!("Internal error: {message}"))],
+                    ..Default::default()
+                },
+                undo: None,
+            }
+        }
+    }
 }
 
 fn execute_op(op: Op, progress: &Arc<FsProgress>, measure: bool) -> JobOutcome {
@@ -6111,5 +6142,28 @@ mod tests {
         let short = win32_path_wide(Path::new("C:\\temp\\x"));
         let text = String::from_utf16_lossy(&short[..short.len() - 1]);
         assert_eq!(text, "C:\\temp\\x");
+    }
+
+    #[test]
+    fn panic_payloads_become_error_text() {
+        let text: &str = "boom";
+        assert_eq!(panic_message(&text), "boom");
+        let owned = String::from("boom");
+        assert_eq!(panic_message(&owned), "boom");
+        assert_eq!(panic_message(&7u32), "unknown panic");
+    }
+
+    #[test]
+    fn a_panicking_job_finishes_as_a_failed_report() {
+        let silent = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let outcome = run_guarded(|| panic!("boom"));
+        std::panic::set_hook(silent);
+        assert_eq!(
+            outcome.report.first_error().as_deref(),
+            Some("Internal error: boom")
+        );
+        assert!(outcome.report.failed.len() == 1);
+        assert!(outcome.undo.is_none());
     }
 }

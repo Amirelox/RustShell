@@ -17,10 +17,20 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Appends regardless of `RUSTSHELL_TRACE`: crash diagnostics (panics, the
+/// watchdog restoring the taskbar) must reach the log without the user having
+/// opted into the trace.
+pub fn always(message: &str) {
+    append(message);
+}
+
 pub fn line(message: &str) {
-    if !enabled() {
-        return;
+    if enabled() {
+        append(message);
     }
+}
+
+fn append(message: &str) {
     let path = std::env::temp_dir().join("rustshell.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)

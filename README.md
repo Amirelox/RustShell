@@ -42,7 +42,7 @@ RustShell replaces the Windows 11 taskbar with one process written from scratch.
 | Progress & badges on buttons | ✅ `RS_NOTIFY_PROGRESS` messages over the tray protocol | `src/progress.rs` |
 | File manager | ✅ tabs, dual pane, previews, own Recycle Bin, undo, built-in ZIP reader, Explorer verbs | `src/files.rs`, `src/fsops.rs`, `src/archive.rs` |
 
-**Out of scope on purpose:** the desktop (wallpaper, icons), the shell dialogs and File Explorer's own window keep running inside `explorer.exe`. In `--replace` mode RustShell hides only the Explorer taskbars, so a crash in the shell can never take the desktop down. A [wallpaper guard](src/wallpaper.rs) checks at startup that the file configured as wallpaper still exists, so a stale registry reference is reported instead of turning the desktop black the moment the bar reserves its space.
+**Out of scope on purpose:** the desktop (wallpaper, icons), the shell dialogs and File Explorer's own window keep running inside `explorer.exe`. In `--replace` mode RustShell hides only the Explorer taskbars, so a crash in the shell can never take the desktop down — and a tiny watchdog process brings Explorer's bar back if the shell dies without restoring it. A [wallpaper guard](src/wallpaper.rs) checks at startup that the file configured as wallpaper still exists, so a stale registry reference is reported instead of turning the desktop black the moment the bar reserves its space.
 
 <p align="center"><img src="docs/media/taskbar.png" alt="RustShell taskbar — primary bar, 1920×48 at 100% DPI" width="100%"></p>
 
@@ -204,6 +204,7 @@ How the fade works: when a flyout becomes visible, `fade_in` switches the window
 - **Explorer integration** (`src/integrate.rs`): `--register` adds per-user `HKCU\Software\Classes\Directory[\Background]` and `Drive` verbs; `--register-default` also sets RustShell as the default folder verb; `--unregister` removes them.
 - Directories are enumerated with `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) on a **worker thread**, filter and sort happen on indices, and the UI thread only ever paints the rows that are on screen. Icons are resolved per extension/path and cached.
 - **File operations are this process's own code** (`src/fsops.rs`), not `SHFileOperation`: recursive copy in 1 MiB chunks, timestamp preservation, `rename` fast path for moves, Explorer's `name - Copy` conflict policy, and cancellation between chunks. `Ctrl+V` keeps both copies, `Ctrl+Shift+V` replaces.
+- **Crash-safe writes**: every copied or extracted file is written to a hidden `.<name>.<pid>.<n>.part` sibling and renamed over its target only after the last chunk and the timestamp are written — a crash or a power cut never leaves a truncated file under the real name (a leftover `.part` is inert and obvious; cancellation and errors delete it). A panic in a file-operation worker is caught and reported as `Internal error: …` in the status bar instead of leaving the job stuck, and every panic in the shell is appended to `%TEMP%\rustshell.log` even without `RUSTSHELL_TRACE`.
 - **ZIP extraction is also ours** (`src/archive.rs`): the central directory is parsed and DEFLATE is decoded by a built-in Huffman decoder — no `zip` crate, no `Shell.Application`. Stored blocks copy straight from the memory-mapped archive, Huffman tables are sized to the actual longest code and cached, timestamps are cached per worker, and worker count adapts to archives dominated by small files. Entries that would escape the target folder (`..`, absolute paths, drive letters) are dropped.
 - `F2` rename, `Ctrl+D` duplicate, `Ctrl+E` extract, `F5` refresh, `Ctrl+H` show hidden, `Ctrl+P` preview pane, `Ctrl+\` dual pane, `Ctrl+Z` undo, `Esc` cancels a running operation or clears search results. Drag & drop from Explorer copies on a different volume and moves on the same one.
 - **Drag files out** (`src/drag.rs`): pressing on a selected row and moving starts a real OLE drag (`DoDragDrop`) with our own `IDataObject` offering `CF_HDROP` + `Preferred DropEffect` and our own `IDropSource` (Esc cancels, releasing the button drops). Files can be dropped into browsers (upload fields, page), Explorer, chat clients or other OLE targets; multi-selection is dragged as a group, Ctrl forces a copy and Shift a move.
@@ -247,7 +248,7 @@ tools\install-autostart.ps1 -Remove  # undo that
 
 `--replace` hides `Shell_TrayWnd` and every `Shell_SecondaryTrayWnd` but leaves Explorer running, therefore the desktop, wallpaper, File Explorer and the shell dialogs keep working. Explorer keeps its 48 px appbar reservation while its bar is hidden (measured: work area `0,0-1920,1032`), so the bar docks to the bottom edge of the monitor and maximised windows stop exactly above it — no `SPI_SETWORKAREA` hack and no second appbar.
 
-If RustShell is killed hard (Task Manager) the native bar stays hidden; `rustshell.exe --restore-taskbar` shows it again. A normal exit restores it automatically. A 1 Hz watchdog re-hides any bar Explorer re-shows, and the bar still steps aside for fullscreen apps (`SHQueryUserNotificationState` plus an exact monitor-rect test, so a maximised window that overhangs its monitor by the resize border does not count).
+A normal exit restores Explorer's bar automatically. If RustShell crashes, aborts or is killed (Task Manager), a tiny watchdog copy of the executable — spawned by `--replace` before the native bars are hidden — sees the non-zero exit code and shows Explorer's bar again, logging the event to `%TEMP%\rustshell.log`; `rustshell.exe --restore-taskbar` does the same by hand. A 1 Hz timer re-hides any bar Explorer re-shows, and the bar still steps aside for fullscreen apps (`SHQueryUserNotificationState` plus an exact monitor-rect test, so a maximised window that overhangs its monitor by the resize border does not count).
 
 The bar never registers an AppBar in this mode — Explorer's reservation is already there — so there is exactly one reservation per monitor and no flicker when RustShell starts.
 
@@ -262,6 +263,7 @@ The bar never registers an AppBar in this mode — Explorer's reservation is alr
 | `--auto-hide` | hide the bar until the pointer touches the edge |
 | `--replace` | hide Explorer's bars and take over (see above) |
 | `--restore-taskbar` | show Explorer's bars again and exit |
+| `--watchdog=<pid>` | internal helper spawned by `--replace`: restores Explorer's bars if that process dies abnormally |
 | `--height=48` | bar height in DIPs, clamped to 24–96 |
 | `--theme=dark\|light\|auto` | force a palette, otherwise follow the registry |
 | `--buttons=all\|primary\|current` | which windows appear on each bar (default `all`) |

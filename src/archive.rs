@@ -396,14 +396,39 @@ struct Job<'a> {
     time: u16,
 }
 
+/// Extracts one entry into a `.part` sibling of its target and renames it into
+/// place once the bytes and the DOS timestamp are written, so a crash or a
+/// cancellation never leaves a half-extracted file under the real name.
 fn run_job(
     job: &Job,
     progress: &Arc<Progress>,
     time_cache: &mut HashMap<u32, Option<windows::Win32::Foundation::FILETIME>>,
 ) -> io::Result<()> {
+    let part = crate::fsops::part_path(&job.target);
+    match write_part(job, &part, progress, time_cache) {
+        Ok(()) => {
+            if let Err(error) = std::fs::rename(&part, &job.target) {
+                let _ = std::fs::remove_file(&part);
+                return Err(error);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&part);
+            Err(error)
+        }
+    }
+}
+
+fn write_part(
+    job: &Job,
+    part: &Path,
+    progress: &Arc<Progress>,
+    time_cache: &mut HashMap<u32, Option<windows::Win32::Foundation::FILETIME>>,
+) -> io::Result<()> {
     let (_, handle) = match job.method {
-        0 => copy_stored(job.data, &job.target, progress)?,
-        8 => inflate_entry(job.data, &job.target, job.size, progress)?,
+        0 => copy_stored(job.data, part, progress)?,
+        8 => inflate_entry(job.data, part, job.size, progress)?,
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
