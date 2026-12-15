@@ -285,15 +285,35 @@ fn plan_tree(source: &Path, target: &Path, plan: &mut Plan, depth: usize) -> io:
     Ok(())
 }
 
+/// Result of the write phase, including which planned jobs completed so the
+/// caller can decide whether a moved source is safe to delete.
+struct Executed {
+    items: u64,
+    bytes: u64,
+    failed: Vec<(PathBuf, String)>,
+    cancelled: bool,
+    dirs_done: Vec<bool>,
+    files_done: Vec<bool>,
+}
+
 /// Writes the plan. Directories are created on this thread (they are cheap and
 /// must exist before the files land), then the files are spread over `workers`
 /// threads — that is what hides the per-file open/write/close latency of an
 /// archive-sized copy.
-fn execute(plan: &Plan, progress: &Arc<Progress>) -> (u64, u64, Vec<(PathBuf, String)>, bool) {
+fn execute(plan: &Plan, progress: &Arc<Progress>) -> Executed {
     let mut failed: Vec<(PathBuf, String)> = Vec::new();
+    let mut dirs_done: Vec<bool> = Vec::with_capacity(plan.dirs.len());
+    let mut dirs_completed = 0u64;
     for (source, target) in &plan.dirs {
-        if let Err(error) = fs::create_dir_all(target) {
-            failed.push((source.clone(), error.to_string()));
+        match fs::create_dir_all(target) {
+            Ok(()) => {
+                dirs_done.push(true);
+                dirs_completed += 1;
+            }
+            Err(error) => {
+                dirs_done.push(false);
+                failed.push((source.clone(), error.to_string()));
+            }
         }
     }
 
@@ -306,6 +326,11 @@ fn execute(plan: &Plan, progress: &Arc<Progress>) -> (u64, u64, Vec<(PathBuf, St
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let done_bytes = std::sync::atomic::AtomicU64::new(0);
     let done_items = std::sync::atomic::AtomicU64::new(0);
+    let files_done: Vec<std::sync::atomic::AtomicBool> = plan
+        .files
+        .iter()
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
     let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let cancelled = std::sync::atomic::AtomicBool::new(false);
 
@@ -326,16 +351,17 @@ fn execute(plan: &Plan, progress: &Arc<Progress>) -> (u64, u64, Vec<(PathBuf, St
                         Ok(bytes) => {
                             done_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                             done_items.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            files_done[*job_index]
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         Err(error) => {
-                            let interrupted = error.kind() == io::ErrorKind::Interrupted;
                             if let Ok(mut list) = errors.lock() {
                                 list.push((job.source.clone(), error.to_string()));
                             }
-                            if interrupted {
+                            if error.kind() == io::ErrorKind::Interrupted {
                                 cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
                             }
-                            break;
                         }
                     }
                 }
@@ -343,16 +369,21 @@ fn execute(plan: &Plan, progress: &Arc<Progress>) -> (u64, u64, Vec<(PathBuf, St
         }
     });
 
-    done_items.fetch_add(plan.dirs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    done_items.fetch_add(dirs_completed, std::sync::atomic::Ordering::Relaxed);
     if let Ok(list) = errors.lock() {
         failed.extend(list.iter().cloned());
     }
-    (
-        done_items.load(std::sync::atomic::Ordering::Relaxed),
-        done_bytes.load(std::sync::atomic::Ordering::Relaxed),
+    Executed {
+        items: done_items.load(std::sync::atomic::Ordering::Relaxed),
+        bytes: done_bytes.load(std::sync::atomic::Ordering::Relaxed),
         failed,
-        cancelled.load(std::sync::atomic::Ordering::Relaxed),
-    )
+        cancelled: cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        dirs_done,
+        files_done: files_done
+            .iter()
+            .map(|done| done.load(std::sync::atomic::Ordering::Relaxed))
+            .collect(),
+    }
 }
 
 fn copy_job(job: &FileJob, progress: &Arc<Progress>) -> io::Result<u64> {
@@ -435,7 +466,13 @@ pub fn duplicate(sources: &[PathBuf], progress: &Arc<Progress>) -> Report {
             report.failed.push((source.clone(), error.to_string()));
         }
     }
-    let (items, bytes, failed, cancelled) = execute(&plan, progress);
+    let Executed {
+        items,
+        bytes,
+        failed,
+        cancelled,
+        ..
+    } = execute(&plan, progress);
     report.items = items;
     report.bytes = bytes;
     report.failed.extend(failed);
@@ -466,6 +503,15 @@ pub fn delete(sources: &[PathBuf], progress: &Arc<Progress>) -> Report {
     report
 }
 
+/// A source queued for removal after a move, with the plan slices that must
+/// all complete before the source may be deleted.
+struct PlannedSource {
+    source: PathBuf,
+    dirs: std::ops::Range<usize>,
+    files: std::ops::Range<usize>,
+    planned: bool,
+}
+
 fn run_sources(
     sources: &[PathBuf],
     destination: &Path,
@@ -475,7 +521,7 @@ fn run_sources(
 ) -> Report {
     let mut report = Report::default();
     let mut plan = Plan::default();
-    let mut removals: Vec<PathBuf> = Vec::new();
+    let mut removals: Vec<PlannedSource> = Vec::new();
     for source in sources {
         if progress.is_cancelled() {
             report.cancelled = true;
@@ -526,32 +572,53 @@ fn run_sources(
             report.bytes += bytes;
             continue;
         }
-        if let Err(error) = plan_copy(source, &target, &mut plan) {
-            report.failed.push((source.clone(), error.to_string()));
-        }
+        let dir_start = plan.dirs.len();
+        let file_start = plan.files.len();
+        let planned = match plan_copy(source, &target, &mut plan) {
+            Ok(()) => true,
+            Err(error) => {
+                report.failed.push((source.clone(), error.to_string()));
+                false
+            }
+        };
         if moving {
-            removals.push(source.clone());
+            removals.push(PlannedSource {
+                source: source.clone(),
+                dirs: dir_start..plan.dirs.len(),
+                files: file_start..plan.files.len(),
+                planned,
+            });
         }
     }
 
-    let (items, bytes, failed, cancelled) = execute(&plan, progress);
+    let Executed {
+        items,
+        bytes,
+        failed,
+        cancelled,
+        dirs_done,
+        files_done,
+    } = execute(&plan, progress);
     report.items += items;
     report.bytes += bytes;
     report.failed.extend(failed);
     report.cancelled |= cancelled;
 
-    // Only remove the sources once their copies are safely written, and never
-    // for a folder that had a failed child.
+    // Only remove a source once every job planned from it completed
+    // successfully; a path in `failed` alone does not prove an unattempted
+    // child was copied.
     if moving && !report.cancelled {
-        for source in removals {
-            let blocked = report
-                .failed
-                .iter()
-                .any(|(path, _)| path.starts_with(&source));
-            if blocked {
+        for removal in removals {
+            let dirs_ok = dirs_done
+                .get(removal.dirs)
+                .is_some_and(|done| done.iter().all(|&ok| ok));
+            let files_ok = files_done
+                .get(removal.files)
+                .is_some_and(|done| done.iter().all(|&ok| ok));
+            if !(removal.planned && dirs_ok && files_ok) {
                 continue;
             }
-            let _ = remove_entry(&source);
+            let _ = remove_entry(&removal.source);
         }
     }
     report
@@ -1023,6 +1090,100 @@ mod tests {
         assert!(source.exists());
         assert_eq!(fs::read(source.join("child.txt")).unwrap(), b"payload");
         assert!(!source.join("A").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_continues_after_a_file_error() {
+        let root = scratch("copy-error-continues");
+        let source_dir = root.join("src");
+        let out = root.join("out");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let workers = workers_for(usize::MAX);
+        let mut sources: Vec<PathBuf> = Vec::new();
+        for index in 0..workers {
+            let source = source_dir.join(format!("fail{index}.txt"));
+            fs::write(&source, vec![7u8; 4096]).unwrap();
+            // The target path is an existing directory, so the planned copy
+            // fails when it tries to open the target as a file.
+            fs::create_dir_all(out.join(format!("fail{index}.txt"))).unwrap();
+            sources.push(source);
+        }
+        for index in 0..4 {
+            let source = source_dir.join(format!("ok{index}.txt"));
+            fs::write(&source, b"A").unwrap();
+            sources.push(source);
+        }
+
+        let report = copy(&sources, &out, Conflict::Replace, &Progress::new());
+
+        assert_eq!(report.failed.len(), workers, "{:?}", report.failed);
+        assert!(!report.cancelled);
+        for index in 0..4 {
+            let target = out.join(format!("ok{index}.txt"));
+            assert_eq!(fs::read(&target).unwrap(), b"A", "{}", target.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_keeps_uncopied_sources_after_a_file_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let root = scratch("move-error-keeps");
+        let source_dir = root.join("src");
+        let out = root.join("out");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let workers = workers_for(usize::MAX);
+        let mut sources: Vec<PathBuf> = Vec::new();
+        for index in 0..workers {
+            let source = source_dir.join(format!("fail{index}.txt"));
+            fs::write(&source, vec![7u8; 4096]).unwrap();
+            fs::create_dir_all(out.join(format!("fail{index}.txt"))).unwrap();
+            sources.push(source);
+        }
+        for index in 0..4 {
+            let source = source_dir.join(format!("ok{index}.txt"));
+            fs::write(&source, b"A").unwrap();
+            sources.push(source);
+        }
+
+        // Keep each good target open without FILE_SHARE_DELETE so the rename
+        // fast path fails and the move has to go through the copy plan, while
+        // the copy worker can still overwrite the placeholder file.
+        let mut blockers = Vec::new();
+        for index in 0..4 {
+            let target = out.join(format!("ok{index}.txt"));
+            fs::write(&target, b"Z").unwrap();
+            let blocker = OpenOptions::new()
+                .write(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .open(&target)
+                .unwrap();
+            blockers.push(blocker);
+        }
+
+        let report = move_paths(&sources, &out, Conflict::Replace, &Progress::new());
+
+        assert_eq!(report.failed.len(), workers, "{:?}", report.failed);
+        for index in 0..4 {
+            let target = out.join(format!("ok{index}.txt"));
+            assert_eq!(fs::read(&target).unwrap(), b"A", "{}", target.display());
+            assert!(!source_dir.join(format!("ok{index}.txt")).exists());
+        }
+        for index in 0..workers {
+            let source = source_dir.join(format!("fail{index}.txt"));
+            assert_eq!(
+                fs::read(&source).unwrap(),
+                vec![7u8; 4096],
+                "{}",
+                source.display()
+            );
+        }
+        drop(blockers);
         let _ = fs::remove_dir_all(&root);
     }
 }
