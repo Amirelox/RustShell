@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="pl">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>RustShell · Agent Loop</title>
+		<link rel="stylesheet" href="/assets/styles.css" />
+	</head>
+	<body>
+		<div class="app">
+			<header class="topbar">
+				<div class="brand">
+					<span class="brand-mark" aria-hidden="true">RS</span>
+					<div>
+						<h1>Agent Loop <span class="brand-sub">RustShell</span></h1>
+						<p class="muted small" id="workspace-name">—</p>
+					</div>
+				</div>
+				<div class="topbar-status" aria-live="polite">
+					<span id="status-pill" class="pill status-unknown">
+						<span class="dot" aria-hidden="true"></span>
+						<span id="status-text">Łączenie…</span>
+					</span>
+					<span id="heartbeat" class="muted small">—</span>
+				</div>
+				<div class="controls">
+					<button
+						id="btn-stop"
+						class="btn btn-danger"
+						type="button"
+						title="Tworzy .agent-loop/STOP i zatrzymuje pętlę po bieżącym kroku"
+					>
+						■ Zatrzymaj pętlę
+					</button>
+					<button
+						id="btn-resume"
+						class="btn btn-primary"
+						type="button"
+						title="Usuwa .agent-loop/STOP i ustawia status running (tryb ciągły)"
+					>
+						▶ Wznów pętlę
+					</button>
+				</div>
+			</header>
+
+			<div id="banner-area" class="banner-area" role="status" aria-live="polite"></div>
+
+			<section class="kpis" aria-label="Podsumowanie pętli">
+				<div class="kpi">
+					<span class="kpi-label">Iteracja</span>
+					<strong class="kpi-value" id="kpi-iteration">—</strong>
+					<span class="kpi-sub" id="kpi-mode">—</span>
+				</div>
+				<div class="kpi">
+					<span class="kpi-label">Ukończone zadania</span>
+					<strong class="kpi-value" id="kpi-done">—</strong>
+					<span class="kpi-sub" id="kpi-total">—</span>
+				</div>
+				<div class="kpi">
+					<span class="kpi-label">Kolejka gotowych</span>
+					<strong class="kpi-value" id="kpi-ready">—</strong>
+					<span class="kpi-sub" id="kpi-in-progress">—</span>
+				</div>
+				<div class="kpi">
+					<span class="kpi-label">Aktywne zadanie</span>
+					<strong class="kpi-value mono" id="kpi-task">—</strong>
+					<span class="kpi-sub" id="kpi-task-title">—</span>
+				</div>
+				<div class="kpi">
+					<span class="kpi-label">Błędy z rzędu</span>
+					<strong class="kpi-value" id="kpi-failures">—</strong>
+					<span class="kpi-sub" id="kpi-last-task">—</span>
+				</div>
+				<div class="kpi">
+					<span class="kpi-label">Gałąź</span>
+					<strong class="kpi-value mono small-value" id="kpi-branch">—</strong>
+					<span class="kpi-sub" id="kpi-last-run">—</span>
+				</div>
+			</section>
+
+			<main class="grid">
+				<section class="stack" aria-label="Aktywność agentów">
+					<article class="card">
+						<div class="card-head">
+							<h2>Loop Director</h2>
+							<span id="director-phase" class="pill neutral">—</span>
+						</div>
+						<p id="director-detail" class="detail-line">—</p>
+						<div class="progress-steps" id="phase-steps" aria-label="Etapy iteracji"></div>
+						<div class="meta-row" id="director-meta"></div>
+					</article>
+
+					<article class="card">
+						<div class="card-head">
+							<h2>Subagenci na żywo</h2>
+							<span id="active-count" class="count-badge">0</span>
+						</div>
+						<div id="active-agents" class="agent-grid"></div>
+					</article>
+
+					<article class="card">
+						<div class="card-head">
+							<h2>Historia subagentów</h2>
+							<span class="muted small">ostatnie wywołania</span>
+						</div>
+						<div id="agent-history" class="history-list"></div>
+					</article>
+
+					<article class="card">
+						<div class="card-head">
+							<h2>Zdarzenia na żywo</h2>
+							<span class="muted small">najnowsze u góry</span>
+						</div>
+						<ol id="events-feed" class="events"></ol>
+					</article>
+				</section>
+
+				<aside class="stack" aria-label="Zadania i stan pętli">
+					<article class="card">
+						<div class="card-head">
+							<h2>Aktywne zadanie</h2>
+							<span id="task-priority" class="pill neutral">—</span>
+						</div>
+						<div id="task-card"></div>
+					</article>
+
+					<article class="card">
+						<div class="card-head">
+							<h2>Backlog</h2>
+							<span id="backlog-counts" class="muted small"></span>
+						</div>
+						<div id="backlog-list" class="backlog-list"></div>
+					</article>
+
+					<article class="card">
+						<div class="card-head">
+							<h2>Journal</h2>
+							<span id="journal-count" class="muted small"></span>
+						</div>
+						<div id="journal-list" class="journal-list"></div>
+					</article>
+
+					<article class="card compact">
+						<div class="card-head">
+							<h2>Stan pętli</h2>
+						</div>
+						<dl id="loop-facts" class="facts"></dl>
+					</article>
+				</aside>
+			</main>
+
+			<footer class="footer">
+				<span id="refresh-info" class="muted small">Oczekiwanie na dane…</span>
+				<span class="muted small">Odświeżanie co 1 s · dane z <code>.agent-loop/</code></span>
+			</footer>
+		</div>
+		<noscript>
+			<p class="noscript">Dashboard wymaga włączonego JavaScriptu.</p>
+		</noscript>
+		<script src="/assets/app.js" defer></script>
+	</body>
+</html>

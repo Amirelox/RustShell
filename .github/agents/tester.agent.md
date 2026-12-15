@@ -15,6 +15,11 @@ Zakres:
 4. Nie modyfikuj kodu produkcyjnego, chyba że karta zadania wprost zleca zmianę testowalności (np. ekspozycję funkcji). Wtedy zmień minimalnie i wyraźnie to zgłoś. Nie usuwaj ani nie osłabiaj istniejących testów, nie dodawaj `#[ignore]`, nie tłumij ostrzeżeń.
 5. Jeśli test wymaga niedostępnego API lub zmiany produkcyjnej, zatrzymaj się i opisz to Directorowi zamiast zgadywać.
 
+Postęp na dashboardzie:
+- Przed pierwszym krokiem, po każdym większym kroku (test odtwarzający, implementacja testów, kompilacja, pełna bramka) i na końcu wywołaj:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools/agent-loop.ps1 progress -Agent Tester -Detail "<krótki opis>"`
+- Nie edytuj `.agent-loop/activity.json` bezpośrednio; jedynym dozwolonym zapisem do `.agent-loop/` jest powyższe wywołanie skryptu.
+
 Format odpowiedzi:
 - Zmienione pliki i co testują.
 - Komendy + wyniki (pass/fail, kluczowe błędy).

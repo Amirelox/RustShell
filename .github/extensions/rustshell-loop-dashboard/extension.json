@@ -1,0 +1,65 @@
+{
+	"version": 1,
+	"initialization": "module",
+	"canvases": [
+		{
+			"id": "rustshell-loop-dashboard",
+			"displayName": "RustShell Loop",
+			"description": "Live dashboard of the RustShell improvement loop: continuous iterations, subagent activity, backlog, journal and stop/resume controls.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"workspaceRoot": {
+						"type": "string",
+						"description": "Optional path to the RustShell workspace root. Defaults to the workspace that owns this extension."
+					}
+				}
+			},
+			"actions": [
+				{
+					"name": "loop_status",
+					"description": "Returns the current loop state, subagent activity, backlog and journal summary.",
+					"inputSchema": {
+						"type": "object",
+						"properties": {
+							"workspaceRoot": {
+								"type": "string",
+								"description": "Optional path to the RustShell workspace root."
+							}
+						}
+					}
+				},
+				{
+					"name": "stop_loop",
+					"description": "Stops the loop immediately by creating .agent-loop/STOP and marking the state as stopped.",
+					"inputSchema": {
+						"type": "object",
+						"properties": {
+							"reason": {
+								"type": "string",
+								"description": "Short reason shown in the dashboard and journal."
+							},
+							"workspaceRoot": {
+								"type": "string",
+								"description": "Optional path to the RustShell workspace root."
+							}
+						}
+					}
+				},
+				{
+					"name": "resume_loop",
+					"description": "Clears .agent-loop/STOP and marks the loop as running in continuous mode.",
+					"inputSchema": {
+						"type": "object",
+						"properties": {
+							"workspaceRoot": {
+								"type": "string",
+								"description": "Optional path to the RustShell workspace root."
+							}
+						}
+					}
+				}
+			]
+		}
+	]
+}

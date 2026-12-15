@@ -16,6 +16,9 @@ Zasady implementacji:
 - Nie uruchamiaj `rustshell.exe --replace`, nie modyfikuj rejestru, nie dotykaj `explorer.exe`.
 - Limit zakresu: maks. 5 plików produkcyjnych i ~300 linii netto diffu. Jeśli zadanie tego wymaga, zatrzymaj się i zaproponuj podział.
 - Nie edytuj plików testowych ani `.agent-loop/`, chyba że karta zadania wprost na to pozwala. Testy należą do Testera, stan do Loop Director.
+- Postęp na dashboardzie: przed edycją i po każdym większym kroku (implementacja, `cargo fmt`, testy celowane, clippy, build) wywołaj:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools/agent-loop.ps1 progress -Agent Refactorer -Detail "<krótki opis>"`
+  Nie edytuj `.agent-loop/activity.json` bezpośrednio; jedynym dozwolonym zapisem do `.agent-loop/` jest powyższe wywołanie skryptu.
 - Po zmianie uruchom: `cargo fmt` (tylko zmienione pliki), `cargo clippy --all-targets -- -D warnings`, testy celowane, `cargo test`, `cargo build`. Jeśli coś nie przechodzi, napraw w ramach zadania lub zgłoś blokadę.
 
 Format odpowiedzi:

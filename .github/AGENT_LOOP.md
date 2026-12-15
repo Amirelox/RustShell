@@ -2,43 +2,75 @@
 
 ## Agenty
 
-- **Loop Director** (`.github/agents/loop-director.agent.md`) — orkiestrator; wybierz go w czacie (harness **Copilot**) i pisz „dalej” / „następna iteracja”.
+- **Loop Director** (`.github/agents/loop-director.agent.md`) — orkiestrator. W czacie (harness **Copilot**) wybierz tego agenta i wpisz **„autopilot”** / **„uruchom pętlę”** (tryb ciągły) albo **„dalej”** / **„następna iteracja”** (jedna iteracja).
 - **Architect**, **Bug Auditor**, **Performance Analyst**, **Tester**, **Refactorer**, **Reviewer** — pomocnicy wywoływani jako subagenci przez Loop Director (`user-invocable: false`).
 
 ## Stan pętli
 
-Stan, backlog i journal żyją w `.agent-loop/` (katalog jest w `.gitignore`, nigdy nie trafia do commita):
+Stan, backlog, journal i aktywność subagentów żyją w `.agent-loop/` (katalog jest w `.gitignore`, nigdy nie trafia do commita):
 
-- `state.json` — status, numer iteracji, aktywna gałąź, baseline;
+- `state.json` — status, tryb (`continuous`/`single`), numer iteracji, aktywna gałąź, heartbeat, baseline;
+- `activity.json` — bieżąca faza Loop Directora, aktywni i zakończeni subagenci, ostatnie zdarzenia (dla dashboardu);
 - `backlog.md` — karty zadań (`T-001`, ...);
 - `journal.md` — historia iteracji;
 - `STOP` — sentinel zatrzymania;
-- `lock` — blokada równoległych iteracji.
+- `lock` — blokada równoległych iteracji (heartbeat aktualizowany przez skrypt; lock starszy niż 10 min jest przejmowany).
 
-## Tryb ręczny
+## Tryb ciągły (autopilot)
 
-1. Otwórz czat w VS Code z harnessem **Copilot** i wybierz agenta **Loop Director**.
-2. Pierwsza tura (iteracja 0): baseline + audyt startowy + backlog, bez zmian w kodzie.
-3. Kolejne tury: napisz „dalej” — Director wykona dokładnie jedną iterację i zakończy turę raportem.
-4. Stop: wpisz **„koniec roboty na dzisiaj”** — Director zapisze `status: "stopped"`, utworzy `.agent-loop/STOP` i zakończy bez wywoływania subagentów.
-5. Wznowienie: wpisz „wznów pętlę” — Director usunie `STOP` i ustawi `status: "running"`.
+Loop Director w trybie ciągłym wykonuje **iterację za iteracją w tej samej turze, bez przerw i bez kończenia tury po pojedynczej iteracji**, dopóki pętla nie zostanie zatrzymana.
 
-## Tryb ciągły (lokalna automacja)
+1. Otwórz czat w VS Code z agentem **Loop Director**.
+2. Wpisz **„autopilot”**, **„uruchom pętlę”** lub **„tryb ciągły”**. Słowo „autopilot” ustawia `state.mode = "continuous"` i od razu startuje pierwszą iterację.
+3. Director sam wybiera kolejne zadania z backlogu (P0 → P3), deleguje do subagentów, weryfikuje bramkę, robi review, commituje i przechodzi do następnej iteracji. Nie pytaj go o zgodę na kolejną iterację — sam kontynuuje.
+4. **Zatrzymanie** (dowolna z metod):
+   - przycisk **„Zatrzymaj pętlę”** w dashboardzie **RustShell Loop**,
+   - `powershell -NoProfile -ExecutionPolicy Bypass -File tools\agent-loop.ps1 stop -Detail "<powód>"`,
+   - wpisanie frazy **„koniec roboty na dzisiaj”** w czacie Loop Director,
+   - utworzenie pliku `.agent-loop/STOP`.
+   Director sprawdza STOP przed każdą iteracją oraz po każdym subagencie; kończy bieżącą niezacommitowaną iterację cofnięciem zmian, zapisuje stan i zwalnia lock.
+5. **Wznowienie:** wpisz **„wznów pętlę”** w czacie Loop Director — Director wywoła `tools\agent-loop.ps1 resume` i od razu wróci do iteracji. Przycisk **„Wznów pętlę”** w dashboardzie oraz `tools\agent-loop.ps1 resume` czyszczą STOP i ustawiają status `running` (przydatne, gdy pętla jest jeszcze w trakcie zatrzymywania lub gdy startuje ją automacja).
 
-1. Otwórz **Agents window → Automations → Create Manually**.
-2. **Run in the Cloud:** wyłączone; **Workspace:** ten projekt; **Agent:** `Loop Director`.
-3. Prompt automacji (nie zawieraj w nim dosłownej frazy stop):
+## Dashboard subagentów (canvas RustShell Loop)
 
-```text
-Wykonaj dokładnie jedną iterację pętli doskonalenia RustShell zgodnie z instrukcjami Loop Director.
-Najpierw sprawdź `.agent-loop/STOP` oraz `state.status`. Jeśli pętla jest zatrzymana, zablokowana lub nie ma zadań, zakończ bez żadnych działań i bez wywoływania subagentów.
-W przeciwnym razie wybierz jedno zadanie z backlogu, wdróż, zweryfikuj, zrecenzuj, zacommituj wyłącznie zaakceptowaną zmianę i zaktualizuj stan oraz journal.
+Dashboard to canvas Copilot w `.github/extensions/rustshell-loop-dashboard/` (zakres workspace). Pokazuje na żywo:
+
+- status pętli, iterację, aktywny task, heartbeat i lock;
+- **Loop Director** — bieżącą fazę, opis, etapy iteracji (wybór → test → implementacja → bramka → review → commit);
+- **subagentów na żywo** — kto aktualnie pracuje, nad jakim zadaniem, jaka faza, szczegóły i czas;
+- historię wywołań subagentów, strumień zdarzeń, backlog, aktywną kartę zadania, journal i baseline;
+- przyciski **Zatrzymaj pętlę** / **Wznów pętlę**.
+
+Otwórz canvas **RustShell Loop** w Agents window (lub poproś agenta: „otwórz dashboard pętli”). Panel odświeża się co sekundę i czyta pliki z `.agent-loop/`.
+
+Aby subagenci byli widoczni na żywo, Loop Director (i subagenci `Tester`/`Refactorer`) zapisują postęp wyłącznie przez:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\agent-loop.ps1 agent-start -Agent Tester -Task T-002 -Phase test-first -Detail "pisanie testu regresyjnego"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\agent-loop.ps1 progress -Agent Tester -Detail "cargo test --lib fsops"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\agent-loop.ps1 agent-end -Agent Tester -Task T-002 -Status done -Summary "6 testów regresyjnych"
 ```
 
-4. **Trigger:** lokalny Cron, np. `*/10 * * * *`.
-5. **Isolation:** nie wybieraj nowego worktree na każdy przebieg — stan `.agent-loop/` musi zostać w tym samym folderze.
-6. Najpierw użyj **Run now** i ręcznie sprawdź przebieg (tool calls, diff, commit), zanim włączysz harmonogram.
-7. Zatrzymanie: wpisz frazę stop w czacie Loop Director (kolejne przebiegi odczytają `.agent-loop/STOP`), dodatkowo wyłącz/pauzuj automację w widoku **Automations**.
+Pozostałe komendy skryptu: `phase`, `event`, `heartbeat`, `lock-acquire`, `lock-release`, `stop`, `resume`, `status`.
+
+## Tryb ręczny (pojedyncze iteracje)
+
+1. Wybierz agenta **Loop Director** w czacie.
+2. Pierwsza tura (iteracja 0): baseline + audyt startowy + backlog, bez zmian w kodzie.
+3. Kolejne tury: napisz **„dalej”** / **„następna iteracja”** — Director wykona dokładnie jedną iterację i zakończy turę raportem.
+4. Stop i wznowienie działają jak w trybie ciągłym.
+
+## Automacje (opcjonalnie)
+
+Jeśli host udostępnia lokalne automacje, możesz dodać automację z agentem **Loop Director** i promptem:
+
+```text
+Uruchom autopilot pętli doskonalenia RustShell zgodnie z .github/agents/loop-director.agent.md.
+Wykonuj iterację za iteracją bez przerwy, dopóki nie istnieje .agent-loop/STOP lub state.status nie będzie stopped/blocked/idle.
+Najpierw sprawdź STOP i lock; nie kończ tury po jednej iteracji. Aktualizuj activity.json przez tools/agent-loop.ps1.
+```
+
+Nie wybieraj nowego worktree na każdy przebieg — stan `.agent-loop/` musi zostać w tym samym folderze. Zatrzymanie: dashboard lub `.agent-loop/STOP` (kolejne przebiegi odczytają sentinel). Jeżeli harmonogram lokalny jest niedostępny w Twoim hoście, użyj czatu z Loop Director i trybu **autopilot** — pętla działa wtedy bez przerw w ramach jednej tury.
 
 ## Zasady bezpieczeństwa
 
@@ -47,3 +79,4 @@ W przeciwnym razie wybierz jedno zadanie z backlogu, wdróż, zweryfikuj, zrecen
 - Bramka: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build` — liczą się tylko nowe problemy względem baseline.
 - Jedna iteracja = jedna logiczna zmiana (maks. ~5 plików produkcyjnych, ~300 linii netto diffu).
 - Maks. 2 rundy naprawcze na zadanie; po 3 blokadach z rzędu pętla zatrzymuje się ze statusem `blocked`.
+- Nigdy nie edytuj `activity.json` ręcznie — używaj `tools/agent-loop.ps1`.
