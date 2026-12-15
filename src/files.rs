@@ -89,6 +89,8 @@ const WM_APP_JOB_DONE: u32 = WM_APP + 42;
 const WM_APP_SEARCH: u32 = WM_APP + 61;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_JOB: usize = 7;
+const TIMER_SEARCH: usize = 8;
+const SEARCH_DEBOUNCE_MS: u32 = 280;
 
 const COMMAND_HEIGHT: f32 = 48.0;
 const TABS_HEIGHT: f32 = 30.0;
@@ -360,6 +362,8 @@ struct View {
     note: String,
     search_job: Option<SearchJob>,
     search_root: Option<PathBuf>,
+    /// Lower-cased query of the recursive scan whose results are in `entries`.
+    search_query: String,
 }
 
 impl View {
@@ -394,6 +398,7 @@ impl View {
             note: String::new(),
             search_job: None,
             search_root: None,
+            search_query: String::new(),
         }
     }
 }
@@ -1147,6 +1152,7 @@ impl State {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.search_root = None;
+        self.search_query.clear();
     }
 
     fn navigate(&mut self, path: PathBuf) {
@@ -1270,14 +1276,15 @@ impl State {
             done: false,
             scanned: 0,
         }));
+        self.search_query = query.to_lowercase();
+        let scope = scope_name(&root);
         self.search_root = Some(root.clone());
         self.search_job = Some(SearchJob {
             cancel: cancel.clone(),
             shared: shared.clone(),
             query: query.clone(),
         });
-        self.focus = Focus::List;
-        self.note = format!("Searching for \"{query}\"…");
+        self.note = format!("Searching for \"{query}\" in {scope} and subfolders…");
         let hwnd = self.hwnd.0 as isize;
         let include_hidden = self.show_hidden;
         std::thread::spawn(move || {
@@ -1308,17 +1315,22 @@ impl State {
             self.entries.extend(results);
             changed = true;
         }
+        let scope = self
+            .search_root
+            .as_deref()
+            .map(scope_name)
+            .unwrap_or_default();
         if done {
             self.search_job = None;
             self.note = format!(
-                "Search \"{query}\": {} matches ({} scanned)",
+                "Search \"{query}\" in {scope} and subfolders: {} matches ({} scanned)",
                 self.entries.len(),
                 scanned
             );
             changed = true;
         } else if changed {
             self.note = format!(
-                "Searching for \"{query}\"… {} found ({} scanned)",
+                "Searching for \"{query}\" in {scope} and subfolders… {} found ({} scanned)",
                 self.entries.len(),
                 scanned
             );
@@ -1328,6 +1340,55 @@ impl State {
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Called whenever the text in the search box changes: filters the current
+    /// listing immediately and arms the debounce timer that starts (or
+    /// restarts) the recursive scan of the current folder and its subfolders.
+    unsafe fn search_edited(&mut self) {
+        if self.search.trim().is_empty() {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            if self.search_root.is_some() {
+                self.stop_search();
+                self.refresh();
+                self.note.clear();
+            } else {
+                self.rebuild_filtered();
+            }
+        } else {
+            self.rebuild_filtered();
+            let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, SEARCH_DEBOUNCE_MS, None);
+        }
+        let _ = InvalidateRect(Some(self.hwnd), None, false);
+    }
+
+    unsafe fn commit_search(&mut self) {
+        if self.focus == Focus::Address {
+            return;
+        }
+        let text = self.search.trim().to_string();
+        let query = text.to_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        let narrows = self.search_job.is_none()
+            && self.search_root.is_some()
+            && search_narrows(&self.search_query, &query);
+        if narrows {
+            self.search_query = query;
+            let scope = self
+                .search_root
+                .as_deref()
+                .map(scope_name)
+                .unwrap_or_default();
+            self.note = format!(
+                "Search \"{text}\" in {scope} and subfolders: {} matches",
+                self.filtered.len()
+            );
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        } else {
+            self.start_recursive_search();
         }
     }
 
@@ -1853,6 +1914,20 @@ fn count_items_capped(path: &Path, cap: usize) -> usize {
     std::fs::read_dir(path)
         .map(|read| read.flatten().take(cap).count())
         .unwrap_or(0)
+}
+
+/// Folder name shown as the scope of a search: the last path component, or
+/// the full path for a drive root like `C:\`.
+fn scope_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// True when every match of `next` is also a match of `previous`, i.e. the
+/// finished result list only needs another filter pass instead of a rescan.
+fn search_narrows(previous: &str, next: &str) -> bool {
+    !previous.is_empty() && next.contains(previous)
 }
 
 fn post_search(
@@ -2690,7 +2765,7 @@ impl State {
             DWRITE_MEASURING_MODE_NATURAL,
         );
         let search_text = if self.search.is_empty() {
-            "Search".to_string()
+            format!("Search {}", scope_name(&self.current))
         } else {
             self.search.clone()
         };
@@ -5085,10 +5160,16 @@ unsafe fn on_char(state: &mut State, code: u32) {
         }
         Focus::Search => {
             state.search.push(character);
-            state.rebuild_filtered();
-            let _ = InvalidateRect(Some(state.hwnd), None, false);
+            state.search_edited();
         }
-        Focus::List => {}
+        Focus::List => {
+            // Type-to-search: typing while the list has focus moves the
+            // character into the search box, the way Explorer's search field
+            // picks up what you type.
+            set_focus(state, Focus::Search);
+            state.search.push(character);
+            state.search_edited();
+        }
     }
 }
 
@@ -5137,13 +5218,17 @@ unsafe fn on_key(state: &mut State, key: u16, ctrl: bool, shift: bool) {
     if state.focus == Focus::Search {
         match key {
             value if value == VK_RETURN.0 => {
+                let _ = KillTimer(Some(state.hwnd), TIMER_SEARCH);
                 state.focus = Focus::List;
-                if !state.search.trim().is_empty() {
+                let query = state.search.trim().to_lowercase();
+                let showing = state.search_root.is_some() && state.search_query == query;
+                if !query.is_empty() && !showing {
                     state.start_recursive_search();
                 }
                 let _ = InvalidateRect(Some(state.hwnd), None, false);
             }
             value if value == VK_ESCAPE.0 => {
+                let _ = KillTimer(Some(state.hwnd), TIMER_SEARCH);
                 state.focus = Focus::List;
                 state.search.clear();
                 if state.search_root.is_some() {
@@ -5152,12 +5237,12 @@ unsafe fn on_key(state: &mut State, key: u16, ctrl: bool, shift: bool) {
                 } else {
                     state.rebuild_filtered();
                 }
+                state.note.clear();
                 let _ = InvalidateRect(Some(state.hwnd), None, false);
             }
             value if value == VK_BACK.0 => {
                 state.search.pop();
-                state.rebuild_filtered();
-                let _ = InvalidateRect(Some(state.hwnd), None, false);
+                state.search_edited();
             }
             _ => {}
         }
@@ -5166,11 +5251,16 @@ unsafe fn on_key(state: &mut State, key: u16, ctrl: bool, shift: bool) {
 
     match key {
         value if value == VK_ESCAPE.0 => {
+            let _ = KillTimer(Some(state.hwnd), TIMER_SEARCH);
             if state.search_root.is_some() {
                 state.stop_search();
                 state.search.clear();
                 state.note = "Search cleared".to_string();
                 state.refresh();
+            } else if !state.search.is_empty() {
+                state.search.clear();
+                state.search_edited();
+                state.note.clear();
             } else if let Some(job) = &state.job {
                 job.progress.cancel();
                 state.note = "Cancelling…".to_string();
@@ -5645,13 +5735,16 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_JOB {
-                if let Some(state) = state(hwnd) {
+            if let Some(state) = state(hwnd) {
+                if wparam.0 == TIMER_JOB {
                     if state.job.is_some() {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     } else {
                         let _ = KillTimer(Some(hwnd), TIMER_JOB);
                     }
+                } else if wparam.0 == TIMER_SEARCH {
+                    let _ = KillTimer(Some(hwnd), TIMER_SEARCH);
+                    state.commit_search();
                 }
             }
             LRESULT(0)
@@ -5875,6 +5968,24 @@ mod tests {
     fn same_root_compares_drives_case_insensitively() {
         assert!(same_root(Path::new("C:\\a"), Path::new("c:\\b")));
         assert!(!same_root(Path::new("C:\\a"), Path::new("D:\\b")));
+    }
+
+    #[test]
+    fn search_scope_uses_the_folder_name() {
+        assert_eq!(
+            scope_name(Path::new("C:\\Users\\amirm\\Desktop")),
+            "Desktop"
+        );
+        assert_eq!(scope_name(Path::new("C:\\")), "C:\\");
+    }
+
+    #[test]
+    fn narrowing_queries_reuse_finished_results() {
+        assert!(search_narrows(".g", ".gif"));
+        assert!(search_narrows(".gif", ".gif"));
+        assert!(!search_narrows(".gif", ".gi"));
+        assert!(!search_narrows(".gif", ".png"));
+        assert!(!search_narrows("", ".gif"));
     }
 
     #[test]
