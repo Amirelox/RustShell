@@ -925,10 +925,12 @@ def scene_start(canvas, t, dur):
         draw_panel(panels[state], 0.0, 1.0)
     else:
         out_state, in_state, p = transition
-        p_out = ease_in_out_cubic(p)
-        p_in = ease_out_cubic(p)
-        draw_panel(panels[out_state], -46.0 * p_out, 1.0 - p_out)
-        draw_panel(panels[in_state], 46.0 * (1.0 - p_in), max(p_in, 0.001))
+        # The outgoing page fades early and the incoming one is opaque by the
+        # time it reaches the middle, so the two never blend into a ghost.
+        out_alpha = max(0.0, 1.0 - p * 1.9)
+        in_alpha = min(1.0, p * 2.6)
+        draw_panel(panels[out_state], -40.0 * ease_in_out_cubic(p), out_alpha)
+        draw_panel(panels[in_state], 44.0 * (1.0 - ease_out_cubic(p)), in_alpha)
 
     # cursor clicks the All apps tab, then Categories
     cursor_a = ease_out_cubic((t - 0.52) / 0.22) * (1.0 - pout)
