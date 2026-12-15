@@ -259,10 +259,8 @@ fn plan_tree(source: &Path, target: &Path, plan: &mut Plan, depth: usize) -> io:
         plan.dirs.push((source.to_path_buf(), target.to_path_buf()));
         plan.items += 1;
         let mut children: Vec<PathBuf> = Vec::new();
-        if let Ok(read) = fs::read_dir(source) {
-            for entry in read.flatten() {
-                children.push(entry.path());
-            }
+        for entry in fs::read_dir(source)? {
+            children.push(entry?.path());
         }
         children.sort();
         for child in children {
@@ -817,6 +815,21 @@ mod tests {
         path
     }
 
+    struct AclCleanup {
+        locked: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Drop for AclCleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.locked)
+                .arg("/reset")
+                .output();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
     #[test]
     fn unique_name_uses_copy_suffix() {
         let root = scratch("unique");
@@ -1185,5 +1198,97 @@ mod tests {
         }
         drop(blockers);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_reports_error_and_move_keeps_source_when_subdirectory_cannot_be_read() {
+        let root = scratch("unreadable-subdir");
+        let source = root.join("A");
+        let locked = source.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(source.join("keep.txt"), b"keep").unwrap();
+        fs::write(locked.join("secret.txt"), b"secret").unwrap();
+
+        // An explicit deny ACE for Everyone blocks listing even when the test
+        // user owns the directory: the deny ACE wins over inherited allows.
+        let output = std::process::Command::new("icacls")
+            .arg(&locked)
+            .args(["/deny", "*S-1-1-0:(R)"])
+            .output()
+            .expect("icacls should be available");
+        assert!(
+            output.status.success(),
+            "icacls /deny failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _cleanup = AclCleanup {
+            locked: locked.clone(),
+            root: root.clone(),
+        };
+        assert!(
+            fs::read_dir(&locked).is_err(),
+            "precondition: deny ACE did not make {} unreadable",
+            locked.display()
+        );
+
+        let copy_out = root.join("copy-out");
+        fs::create_dir_all(&copy_out).unwrap();
+        let copy_report = copy(
+            std::slice::from_ref(&source),
+            &copy_out,
+            Conflict::KeepBoth,
+            &Progress::new(),
+        );
+
+        // On the same volume a move would rename the directory and never walk
+        // the tree. A pre-existing non-empty destination forces the copy plan.
+        let move_out = root.join("move-out");
+        fs::create_dir_all(move_out.join("A")).unwrap();
+        fs::write(move_out.join("A/existing.txt"), b"existing").unwrap();
+        let move_report = move_paths(
+            std::slice::from_ref(&source),
+            &move_out,
+            Conflict::Replace,
+            &Progress::new(),
+        );
+
+        let keep_exists = source.join("keep.txt").exists();
+        let secret_exists = source.join("locked/secret.txt").exists();
+        assert!(
+            keep_exists && secret_exists,
+            "move must leave the source untouched when a subdirectory cannot be read \
+             (keep.txt: {keep_exists}, locked/secret.txt: {secret_exists}, \
+             copy failed: {:?}, move failed: {:?})",
+            copy_report.failed,
+            move_report.failed
+        );
+        assert!(
+            !copy_report.failed.is_empty(),
+            "copy silently ignored the unreadable subdirectory: {:?}",
+            copy_report.failed
+        );
+        assert!(
+            copy_report
+                .failed
+                .iter()
+                .any(|(path, error)| path == &source && !error.is_empty()),
+            "copy failure should name {}: {:?}",
+            source.display(),
+            copy_report.failed
+        );
+        assert!(
+            !move_report.failed.is_empty(),
+            "move silently ignored the unreadable subdirectory: {:?}",
+            move_report.failed
+        );
+        assert!(
+            move_report
+                .failed
+                .iter()
+                .any(|(path, error)| path == &source && !error.is_empty()),
+            "move failure should name {}: {:?}",
+            source.display(),
+            move_report.failed
+        );
     }
 }
