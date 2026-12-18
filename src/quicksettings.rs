@@ -27,7 +27,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
 };
-use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_TOP, ShellExecuteW};
+use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_TOP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -1039,15 +1039,7 @@ unsafe extern "system" fn wndproc(
 }
 
 unsafe fn open_uri(uri: &str) {
-    let wide: Vec<u16> = uri.encode_utf16().chain(Some(0)).collect();
-    ShellExecuteW(
-        None,
-        w!("open"),
-        PCWSTR(wide.as_ptr()),
-        PCWSTR::null(),
-        PCWSTR::null(),
-        SW_SHOWNORMAL,
-    );
+    crate::taskbar::open_detached(uri.to_string(), None, SW_SHOWNORMAL);
 }
 
 unsafe fn format(

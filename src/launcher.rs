@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -30,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     ABE_TOP, BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, ShellExecuteW,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
@@ -53,6 +54,9 @@ const SECTION_HEADER: f32 = 26.0;
 const MAX_RECENT_SHOWN: usize = 6;
 const RECENT_COLUMNS: usize = 3;
 const APP_CACHE_MILLIS: u64 = 300_000;
+/// A catalog load taking longer than this is treated as lost (the shell's
+/// `shell:AppsFolder` enumeration can wedge) and a fresh one may be started.
+const CATALOG_JOB_TIMEOUT_MILLIS: u64 = 30_000;
 const CLOSE_GUARD_MILLIS: u64 = 300;
 const FOOTER_HEIGHT: f32 = 56.0;
 /// Small tabs above the list: Home / All apps / Categories.
@@ -219,6 +223,8 @@ pub fn is_open() -> bool {
 }
 
 pub const WM_APP_PRELOAD: u32 = WM_APP + 10;
+/// Posted to the Start window when the background catalog load has finished.
+const WM_APP_CATALOG: u32 = WM_APP + 11;
 
 pub unsafe fn preload() {
     let Ok(hwnd) = ensure_window() else {
@@ -380,6 +386,36 @@ struct AppEntry {
     icon_tried: bool,
 }
 
+/// Plain catalog record produced on the background loader thread; `AppEntry`
+/// owns HICONs and stays on the UI thread.
+struct RawApp {
+    name: String,
+    path_text: String,
+}
+
+impl RawApp {
+    fn into_entry(self) -> AppEntry {
+        let name_wide = self.name.encode_utf16().collect();
+        let path = self.path_text.encode_utf16().chain(Some(0)).collect();
+        AppEntry {
+            name: self.name,
+            name_wide,
+            path,
+            path_text: self.path_text,
+            icon: None,
+            icon_tried: false,
+        }
+    }
+}
+
+/// A catalog load running on a worker thread. `reload_if_stale` never waits for
+/// it: the loader stores the records and posts `WM_APP_CATALOG`, and the
+/// entries are applied on the UI thread when that message arrives.
+struct CatalogJob {
+    result: Arc<Mutex<Option<Vec<RawApp>>>>,
+    started: u64,
+}
+
 /// Position of one clickable entry inside the launcher.
 struct Slot {
     rect: D2D_RECT_F,
@@ -425,6 +461,7 @@ pub struct Launcher {
     hint_format: IDWriteTextFormat,
     apps: Vec<AppEntry>,
     apps_loaded: u64,
+    catalog_job: Option<CatalogJob>,
     filtered: Vec<usize>,
     query: String,
     selection: usize,
@@ -484,6 +521,7 @@ impl Launcher {
             hint_format,
             apps: Vec::new(),
             apps_loaded: 0,
+            catalog_job: None,
             filtered: Vec::new(),
             query: String::new(),
             selection: 0,
@@ -584,9 +622,75 @@ impl Launcher {
         if !self.apps.is_empty() && now.saturating_sub(self.apps_loaded) < APP_CACHE_MILLIS {
             return;
         }
-        self.apps = load_apps();
-        self.apps_loaded = now;
+        // Walking the Start Menu and enumerating shell:AppsFolder takes seconds;
+        // running that here froze the whole shell — taskbar included, because it
+        // shares this UI thread — every time Start was opened after the cache
+        // expired. Load on a worker and apply the result from WM_APP_CATALOG.
+        if let Some(job) = &self.catalog_job {
+            if now.saturating_sub(job.started) < CATALOG_JOB_TIMEOUT_MILLIS {
+                return;
+            }
+        }
+        let shared: Arc<Mutex<Option<Vec<RawApp>>>> = Arc::new(Mutex::new(None));
+        self.catalog_job = Some(CatalogJob {
+            result: shared.clone(),
+            started: now,
+        });
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let entries = match std::panic::catch_unwind(load_catalog) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    crate::trace::always("launcher: catalog load panicked");
+                    Vec::new()
+                }
+            };
+            if let Ok(mut slot) = shared.lock() {
+                *slot = Some(entries);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_APP_CATALOG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    /// Called from `WM_APP_CATALOG`: swaps in the catalog a background load
+    /// finished and rebuilds the lists that hold indices into it.
+    fn finish_catalog_job(&mut self) {
+        let Some(job) = &self.catalog_job else {
+            return;
+        };
+        let ready = job.result.lock().ok().and_then(|mut slot| slot.take());
+        let Some(entries) = ready else {
+            return;
+        };
+        self.catalog_job = None;
+        self.apps = entries.into_iter().map(RawApp::into_entry).collect();
+        self.apps_loaded = now_millis();
         self.rebuild_views();
+        self.rebuild_view_list();
+        self.layout_sections();
+        let length = if self.query.is_empty() && self.view == View::Home {
+            self.slots.len()
+        } else {
+            self.filtered.len()
+        };
+        if self.selection >= length {
+            self.selection = length.saturating_sub(1);
+        }
+        self.clamp_scroll();
+        crate::trace::line(&format!(
+            "launcher: catalog loaded {} entries",
+            self.apps.len()
+        ));
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     /// Finds the catalog entry for `path`, adding a synthetic one when the app
@@ -1332,16 +1436,10 @@ impl Launcher {
             };
             match command {
                 Some(command) => {
-                    use windows::Win32::UI::Shell::ShellExecuteW;
-                    use windows::core::{PCWSTR, w};
-                    let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
-                    ShellExecuteW(
-                        None,
-                        w!("open"),
-                        w!("cmd.exe"),
-                        PCWSTR(wide.as_ptr()),
-                        PCWSTR::null(),
-                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    crate::taskbar::open_detached(
+                        "cmd.exe".to_string(),
+                        Some(command.to_string()),
+                        SW_HIDE,
                     );
                 }
                 None => {
@@ -1762,14 +1860,7 @@ impl Launcher {
 }
 
 unsafe fn launch(app: &AppEntry) {
-    ShellExecuteW(
-        None,
-        w!("open"),
-        PCWSTR(app.path.as_ptr()),
-        PCWSTR::null(),
-        PCWSTR::null(),
-        SW_SHOWNORMAL,
-    );
+    crate::taskbar::open_detached(app.path_text.clone(), None, SW_SHOWNORMAL);
 }
 
 unsafe fn icon_for(path: &[u16]) -> Option<HICON> {
@@ -1885,7 +1976,12 @@ fn relative_time(last_used: u64) -> String {
     }
 }
 
-fn load_apps() -> Vec<AppEntry> {
+/// Loads the Start-menu catalog (shortcuts plus packaged apps). Runs on the
+/// worker thread started by `reload_if_stale`, never on the UI thread:
+/// enumerating `shell:AppsFolder` alone takes well over a second.
+fn load_catalog() -> Vec<RawApp> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for root in start_menu_roots() {
@@ -1896,10 +1992,15 @@ fn load_apps() -> Vec<AppEntry> {
     }
     entries.sort_by_key(|entry| entry.name.to_lowercase());
     entries.truncate(700);
+    if initialized {
+        unsafe {
+            CoUninitialize();
+        }
+    }
     entries
 }
 
-unsafe fn load_uwp(entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+unsafe fn load_uwp(entries: &mut Vec<RawApp>, seen: &mut HashSet<String>) {
     let folder: windows::core::Result<IShellItem> =
         SHCreateItemFromParsingName(w!("shell:AppsFolder"), None);
     let Ok(folder) = folder else {
@@ -1939,16 +2040,9 @@ unsafe fn load_uwp(entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
             continue;
         }
 
-        entries.push(AppEntry {
+        entries.push(RawApp {
             name: name.clone(),
-            name_wide: name.encode_utf16().collect(),
-            path: format!("shell:AppsFolder\\{id}")
-                .encode_utf16()
-                .chain(Some(0))
-                .collect(),
             path_text: format!("shell:AppsFolder\\{id}"),
-            icon: None,
-            icon_tried: false,
         });
         added += 1;
         if added > 500 {
@@ -1981,7 +2075,7 @@ fn start_menu_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn walk(dir: &Path, depth: u32, entries: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+fn walk(dir: &Path, depth: u32, entries: &mut Vec<RawApp>, seen: &mut HashSet<String>) {
     if depth > 4 {
         return;
     }
@@ -2008,20 +2102,11 @@ fn walk(dir: &Path, depth: u32, entries: &mut Vec<AppEntry>, seen: &mut HashSet<
         if name.is_empty() || !seen.insert(name.to_lowercase()) {
             continue;
         }
-        entries.push(AppEntry {
+        entries.push(RawApp {
             name: name.to_string(),
-            name_wide: name.encode_utf16().collect(),
-            path: wide_path(&path),
             path_text: path.to_string_lossy().into_owned(),
-            icon: None,
-            icon_tried: false,
         });
     }
-}
-
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 unsafe fn glyph_text_format(
@@ -2103,6 +2188,12 @@ pub unsafe extern "system" fn wndproc(
             }
             Err(_) => LRESULT(-1),
         },
+        WM_APP_CATALOG => {
+            if let Some(launcher) = state(hwnd) {
+                launcher.finish_catalog_job();
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             if let Some(launcher) = state(hwnd) {
                 launcher.paint();
@@ -2403,5 +2494,27 @@ mod tests {
                 let _ = DestroyIcon(icon);
             }
         }
+    }
+
+    #[test]
+    fn raw_catalog_entries_convert_to_wide_paths() {
+        let entry = RawApp {
+            name: "Notepad".to_string(),
+            path_text: "C:\\tools\\notepad.exe".to_string(),
+        }
+        .into_entry();
+        assert_eq!(entry.name, "Notepad");
+        assert_eq!(
+            entry.name_wide,
+            "Notepad".encode_utf16().collect::<Vec<u16>>()
+        );
+        let expected: Vec<u16> = "C:\\tools\\notepad.exe"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        assert_eq!(entry.path, expected);
+        assert_eq!(entry.path_text, "C:\\tools\\notepad.exe");
+        assert!(entry.icon.is_none());
+        assert!(!entry.icon_tried);
     }
 }

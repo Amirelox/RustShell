@@ -286,20 +286,17 @@ fn recent_documents_uncached(exe: &str, limit: usize) -> Vec<Recent> {
     found
 }
 
-/// Opens a recent document with the shell default handler.
+/// Opens a recent document with the shell default handler, off the UI thread.
 pub fn open(path: &str) -> bool {
-    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let result = unsafe {
-        windows::Win32::UI::Shell::ShellExecuteW(
-            None,
-            windows::core::w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        )
-    };
-    result.0 as isize > 32
+    if path.is_empty() {
+        return false;
+    }
+    crate::taskbar::open_detached(
+        path.to_string(),
+        None,
+        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+    );
+    true
 }
 
 #[cfg(test)]

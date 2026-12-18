@@ -2043,23 +2043,11 @@ impl Taskbar {
             .map(|file| format!("\"{file}\""))
             .collect::<Vec<_>>()
             .join(" ");
-        let exe_wide: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
-        let params_wide: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(exe_wide.as_ptr()),
-                PCWSTR(params_wide.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
         crate::trace::line(&format!(
-            "taskbar: dropped {} file(s) on {exe} -> {}",
-            files.len(),
-            result.0 as isize
+            "taskbar: dropped {} file(s) on {exe}",
+            files.len()
         ));
+        open_detached(exe, Some(parameters), SW_SHOWNORMAL);
     }
 
     fn show_tray_menu(&mut self) {
@@ -2236,7 +2224,7 @@ impl Taskbar {
                 MINIMIZED.with(|list| list.borrow_mut().drain(..).collect::<Vec<_>>());
             if !previously.is_empty() {
                 for hwnd in previously.drain(..) {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = show_window(hwnd, SW_RESTORE);
                 }
                 crate::trace::line("taskbar: show desktop -> restore");
                 return;
@@ -2252,7 +2240,7 @@ impl Taskbar {
                 LPARAM(&mut context as *mut DesktopContext as isize),
             );
             for hwnd in &context.items {
-                if ShowWindow(*hwnd, SW_MINIMIZE).as_bool() {
+                if show_window(*hwnd, SW_MINIMIZE).as_bool() {
                     MINIMIZED.with(|list| list.borrow_mut().push(*hwnd));
                 }
             }
@@ -2306,15 +2294,7 @@ impl Taskbar {
                 _ => {
                     let command = commands.get(chosen).cloned().unwrap_or_default();
                     if !command.is_empty() {
-                        let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
-                        ShellExecuteW(
-                            None,
-                            w!("open"),
-                            PCWSTR(wide.as_ptr()),
-                            PCWSTR::null(),
-                            PCWSTR::null(),
-                            SW_SHOWNORMAL,
-                        );
+                        crate::taskbar::open_detached(command, None, SW_SHOWNORMAL);
                     }
                 }
             }
@@ -2347,29 +2327,11 @@ impl Taskbar {
         ];
         let callback = Box::new(|chosen: usize| unsafe {
             match chosen {
-                0 => {
-                    ShellExecuteW(
-                        None,
-                        w!("open"),
-                        w!("taskmgr.exe"),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    );
-                }
+                0 => open_detached("taskmgr.exe".to_string(), None, SW_SHOWNORMAL),
                 1 => {
                     let _ = crate::files::open(None);
                 }
-                2 => {
-                    ShellExecuteW(
-                        None,
-                        w!("open"),
-                        w!("ms-settings:taskbar"),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    );
-                }
+                2 => open_detached("ms-settings:taskbar".to_string(), None, SW_SHOWNORMAL),
                 3 => refresh_bars(),
                 4 => close_all_bars(),
                 _ => {}
@@ -2508,19 +2470,8 @@ impl Taskbar {
             let _ = crate::files::open(None);
             return;
         }
-        let wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
-        let result = ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        crate::trace::line(&format!(
-            "taskbar: new instance of {key} -> {}",
-            result.0 as isize
-        ));
+        crate::trace::line(&format!("taskbar: new instance of {key}"));
+        open_detached(key, None, SW_SHOWNORMAL);
     }
 
     /// True once the pointer left the click slop of the press that started a drag.
@@ -2873,7 +2824,7 @@ unsafe extern "system" fn collect_native_bar(hwnd: HWND, _lparam: LPARAM) -> BOO
             }
         });
         if IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = show_window(hwnd, SW_HIDE);
             if !known {
                 crate::trace::line(&format!("replace: hid native bar {hwnd:?} ({name})"));
             }
@@ -2895,7 +2846,7 @@ pub unsafe fn show_native_taskbars() {
     let bars: Vec<HWND> = NATIVE_BARS.with(|bars| bars.borrow_mut().drain(..).collect());
     for hwnd in &bars {
         if IsWindow(Some(*hwnd)).as_bool() {
-            let _ = ShowWindow(*hwnd, SW_SHOWNOACTIVATE);
+            let _ = show_window(*hwnd, SW_SHOWNOACTIVATE);
         }
     }
     if !bars.is_empty() {
@@ -2910,7 +2861,7 @@ pub unsafe fn force_show_native_taskbars() -> usize {
     let mut shown = 0usize;
     let mut after = HWND::default();
     while let Ok(hwnd) = FindWindowExW(None, Some(after), w!("Shell_TrayWnd"), PCWSTR::null()) {
-        if ShowWindow(hwnd, SW_SHOWNOACTIVATE).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+        if show_window(hwnd, SW_SHOWNOACTIVATE).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             shown += 1;
         }
         after = hwnd;
@@ -2923,7 +2874,7 @@ pub unsafe fn force_show_native_taskbars() -> usize {
         PCWSTR::null(),
     ) {
         if IsWindow(Some(hwnd)).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = show_window(hwnd, SW_SHOWNOACTIVATE);
             shown += 1;
         }
         after = hwnd;
@@ -3065,6 +3016,23 @@ pub unsafe fn create_window(monitor: HMONITOR) -> windows::core::Result<HWND> {
         Some(HINSTANCE(instance.0)),
         None,
     )
+}
+
+/// Shows a window with `command` without waiting on a foreign message loop.
+///
+/// `ShowWindow` sends the show and position messages synchronously to the
+/// window's thread; on a hung application it blocked forever, which froze the
+/// whole taskbar when its button, a preview card or "Show desktop" touched it.
+/// Foreign windows get `ShowWindowAsync`, which only posts the request, while
+/// our own windows keep the synchronous call.
+pub(crate) unsafe fn show_window(window: HWND, command: SHOW_WINDOW_CMD) -> BOOL {
+    let mut owner = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut owner));
+    if owner == std::process::id() {
+        ShowWindow(window, command)
+    } else {
+        ShowWindowAsync(window, command)
+    }
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -3238,13 +3206,13 @@ unsafe fn run_group_action(action: GroupAction, targets: &[HWND]) {
         GroupAction::Activate(hwnd) => activate_window(hwnd),
         GroupAction::MinimizeAll => {
             for target in targets {
-                let _ = ShowWindow(*target, SW_MINIMIZE);
+                let _ = show_window(*target, SW_MINIMIZE);
             }
         }
         GroupAction::RestoreAll => {
             for target in targets {
                 if IsIconic(*target).as_bool() {
-                    let _ = ShowWindow(*target, SW_RESTORE);
+                    let _ = show_window(*target, SW_RESTORE);
                 }
             }
         }
@@ -3333,18 +3301,42 @@ fn truncate(text: &str, limit: usize) -> String {
     shortened
 }
 
+/// Opens a shell target (executable, document, URI, `shell:` path) on a
+/// short-lived worker thread.
+///
+/// `ShellExecuteW` can wait seconds for a DDE conversation timeout, a slow
+/// protocol handler or a busy shell, and it ran on the UI thread — one slow
+/// launch froze the whole taskbar. The worker initialises its own COM apartment
+/// because shell extensions expect one.
+pub(crate) fn open_detached(target: String, parameters: Option<String>, show: SHOW_WINDOW_CMD) {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    std::thread::spawn(move || unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let target_wide: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+        let parameters_wide: Option<Vec<u16>> = parameters
+            .as_ref()
+            .map(|value| value.encode_utf16().chain(Some(0)).collect());
+        let result = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(target_wide.as_ptr()),
+            parameters_wide
+                .as_ref()
+                .map_or(PCWSTR::null(), |wide| PCWSTR(wide.as_ptr())),
+            PCWSTR::null(),
+            show,
+        );
+        crate::trace::line(&format!("launch: {target} -> {}", result.0 as isize));
+        if initialized {
+            CoUninitialize();
+        }
+    });
+}
+
 /// Launches an executable for a pinned app that has no window yet.
 unsafe fn launch(path: &str) {
-    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let result = ShellExecuteW(
-        None,
-        w!("open"),
-        PCWSTR(wide.as_ptr()),
-        PCWSTR::null(),
-        PCWSTR::null(),
-        SW_SHOWNORMAL,
-    );
-    crate::trace::line(&format!("taskbar: launch {path} -> {}", result.0 as isize));
+    crate::trace::line(&format!("taskbar: launch {path}"));
+    open_detached(path.to_string(), None, SW_SHOWNORMAL);
 }
 
 /// "Show desktop" from the Win+X menu: minimises every bar's monitor.
@@ -3377,15 +3369,7 @@ pub unsafe fn show_power_menu() {
                     2 => "shutdown /s /t 0",
                     _ => "shutdown /l",
                 };
-                let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    w!("cmd.exe"),
-                    PCWSTR(wide.as_ptr()),
-                    PCWSTR::null(),
-                    SW_HIDE,
-                );
+                open_detached("cmd.exe".to_string(), Some(command.to_string()), SW_HIDE);
             }
         }
     });
@@ -3547,15 +3531,15 @@ unsafe fn activate_window(target: HWND) {
     let foreground = GetForegroundWindow();
     if target == foreground {
         if IsIconic(target).as_bool() {
-            let _ = ShowWindow(target, SW_RESTORE);
+            let _ = show_window(target, SW_RESTORE);
         } else {
-            let _ = ShowWindow(target, SW_MINIMIZE);
+            let _ = show_window(target, SW_MINIMIZE);
         }
         return;
     }
 
     if IsIconic(target).as_bool() {
-        let _ = ShowWindow(target, SW_RESTORE);
+        let _ = show_window(target, SW_RESTORE);
     }
 
     // SwitchToThisWindow ignores the foreground lock, so a click on the
@@ -3570,7 +3554,9 @@ unsafe fn activate_window(target: HWND) {
         if foreground_thread != 0 && foreground_thread != current_thread {
             attached = AttachThreadInput(current_thread, foreground_thread, true).as_bool();
         }
-        let _ = BringWindowToTop(target);
+        // Not `BringWindowToTop`: it sends the position messages synchronously to
+        // the target window and blocked the whole bar whenever that application
+        // was hung. `SetForegroundWindow` only asks the window manager.
         let _ = SetForegroundWindow(target);
         if attached {
             let _ = AttachThreadInput(current_thread, foreground_thread, false);

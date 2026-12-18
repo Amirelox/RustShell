@@ -691,7 +691,7 @@ unsafe extern "system" fn wndproc(
             hide();
             if let Some(member) = target {
                 if IsIconic(member).as_bool() {
-                    let _ = ShowWindow(member, SW_RESTORE);
+                    let _ = crate::taskbar::show_window(member, SW_RESTORE);
                 }
                 SwitchToThisWindow(member, true);
             }

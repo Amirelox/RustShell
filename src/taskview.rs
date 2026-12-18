@@ -750,7 +750,7 @@ unsafe fn activate(target: HWND) {
         return;
     }
     if IsIconic(target).as_bool() {
-        let _ = ShowWindow(target, SW_RESTORE);
+        let _ = crate::taskbar::show_window(target, SW_RESTORE);
     }
     SwitchToThisWindow(target, true);
     if GetForegroundWindow() != target {
@@ -760,7 +760,9 @@ unsafe fn activate(target: HWND) {
         if foreground_thread != 0 && foreground_thread != current_thread {
             attached = AttachThreadInput(current_thread, foreground_thread, true).as_bool();
         }
-        let _ = BringWindowToTop(target);
+        // Not `BringWindowToTop`: it sends the position messages synchronously to
+        // the target window and blocked the whole shell whenever that application
+        // was hung. `SetForegroundWindow` only asks the window manager.
         let _ = SetForegroundWindow(target);
         if attached {
             let _ = AttachThreadInput(current_thread, foreground_thread, false);
